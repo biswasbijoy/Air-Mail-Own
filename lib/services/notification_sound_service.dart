@@ -66,33 +66,36 @@ class NotificationSoundService {
       );
 
       if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
-        final androidImpl = _notifications
-            .resolvePlatformSpecificImplementation<
-                AndroidFlutterLocalNotificationsPlugin>();
-        await androidImpl?.requestNotificationsPermission();
-        await androidImpl?.requestExactAlarmsPermission();
+        try {
+          final androidImpl = _notifications
+              .resolvePlatformSpecificImplementation<
+                  AndroidFlutterLocalNotificationsPlugin>();
+          await androidImpl?.requestNotificationsPermission();
 
-        await androidImpl?.createNotificationChannel(
-          const AndroidNotificationChannel(
-            'airmail_calls_v2',
-            'Incoming Calls',
-            description: 'Notifications for incoming calls',
-            importance: Importance.max,
-            playSound: true,
-            enableVibration: true,
-            enableLights: true,
-          ),
-        );
-        await androidImpl?.createNotificationChannel(
-          const AndroidNotificationChannel(
-            'airmail_messages_v2',
-            'Messages',
-            description: 'Notifications for incoming chat messages',
-            importance: Importance.high,
-            playSound: true,
-            enableVibration: true,
-          ),
-        );
+          await androidImpl?.createNotificationChannel(
+            const AndroidNotificationChannel(
+              'airmail_calls_v2',
+              'Incoming Calls',
+              description: 'Notifications for incoming calls',
+              importance: Importance.max,
+              playSound: true,
+              enableVibration: true,
+              enableLights: true,
+            ),
+          );
+          await androidImpl?.createNotificationChannel(
+            const AndroidNotificationChannel(
+              'airmail_messages_v2',
+              'Messages',
+              description: 'Notifications for incoming chat messages',
+              importance: Importance.high,
+              playSound: true,
+              enableVibration: true,
+            ),
+          );
+        } catch (e) {
+          debugPrint('Android notification setup error: $e');
+        }
       }
 
       // Pre-synthesize tone wav bytes

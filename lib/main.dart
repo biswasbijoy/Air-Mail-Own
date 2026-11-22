@@ -17,7 +17,11 @@ void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await ThemeController.instance.loadThemeMode();
   await SettingsService.instance.loadSettings();
-  await NotificationSoundService.instance.init();
+  try {
+    await NotificationSoundService.instance.init();
+  } catch (e) {
+    debugPrint('NotificationSoundService init failed: $e');
+  }
 
   NotificationSoundService.instance.onReturnToCall = () {
     if (CallService.instance.state != CallState.idle) {
