@@ -32,4 +32,13 @@ class BackgroundService {
       debugPrint('BackgroundService bringToForeground error: $e');
     }
   }
+
+  static Future<void> moveToBackground() async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    try {
+      await _channel.invokeMethod('moveToBackground');
+    } catch (e) {
+      debugPrint('BackgroundService moveToBackground error: $e');
+    }
+  }
 }

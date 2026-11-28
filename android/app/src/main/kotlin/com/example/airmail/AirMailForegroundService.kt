@@ -9,17 +9,40 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.embedding.engine.FlutterEngineCache
+import io.flutter.embedding.engine.dart.DartExecutor
 
 class AirMailForegroundService : Service() {
     companion object {
         const val CHANNEL_ID = "airmail_background_service"
         const val NOTIFICATION_ID = 9999
+        const val ENGINE_ID = "airmail_flutter_engine"
         private var isRunning = false
+        private var sharedEngine: FlutterEngine? = null
+
+        fun isServiceRunning(): Boolean = isRunning
+
+        fun getOrCreateEngine(context: Context): FlutterEngine {
+            val cached = FlutterEngineCache.getInstance().get(ENGINE_ID)
+            if (cached != null) {
+                sharedEngine = cached
+                return cached
+            }
+            val engine = FlutterEngine(context.applicationContext)
+            engine.dartExecutor.executeDartEntrypoint(
+                DartExecutor.DartEntrypoint.createDefault()
+            )
+            FlutterEngineCache.getInstance().put(ENGINE_ID, engine)
+            sharedEngine = engine
+            return engine
+        }
 
         fun start(context: Context) {
-            if (isRunning) return
             try {
                 val intent = Intent(context, AirMailForegroundService::class.java)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -33,7 +56,6 @@ class AirMailForegroundService : Service() {
         }
 
         fun stop(context: Context) {
-            if (!isRunning) return
             try {
                 val intent = Intent(context, AirMailForegroundService::class.java)
                 context.stopService(intent)
@@ -93,7 +115,31 @@ class AirMailForegroundService : Service() {
                 e2.printStackTrace()
             }
         }
+
+        // Ensure Flutter engine is running on main looper so background WebSocket remains active
+        Handler(Looper.getMainLooper()).post {
+            try {
+                getOrCreateEngine(applicationContext)
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
+
         return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        // Ensure engine is kept alive when task is removed from recents
+        if (isRunning) {
+            Handler(Looper.getMainLooper()).post {
+                try {
+                    getOrCreateEngine(applicationContext)
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
+        }
     }
 
     override fun onDestroy() {

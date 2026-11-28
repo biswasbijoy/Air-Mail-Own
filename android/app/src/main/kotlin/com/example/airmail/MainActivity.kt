@@ -1,6 +1,11 @@
 package com.example.airmail
 
+import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -8,6 +13,25 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
     private val SHARE_CHANNEL = "com.example.airmail/share"
     private val BG_CHANNEL = "com.example.airmail/background"
+
+    override fun provideFlutterEngine(context: Context): FlutterEngine {
+        return AirMailForegroundService.getOrCreateEngine(context)
+    }
+
+    override fun shouldDestroyEngineWithHost(): Boolean = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(
+            WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -43,12 +67,27 @@ class MainActivity : FlutterActivity() {
                     AirMailForegroundService.stop(applicationContext)
                     result.success(true)
                 }
+                "moveToBackground" -> {
+                    moveTaskToBack(true)
+                    result.success(true)
+                }
                 "bringToForeground" -> {
                     try {
+                        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+                        val wakeLock = powerManager.newWakeLock(
+                            PowerManager.FULL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE,
+                            "airmail:call_wakelock"
+                        )
+                        wakeLock.acquire(10000)
+
                         val intent = Intent(applicationContext, MainActivity::class.java).apply {
                             action = Intent.ACTION_MAIN
                             addCategory(Intent.CATEGORY_LAUNCHER)
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                            addFlags(
+                                Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                Intent.FLAG_ACTIVITY_SINGLE_TOP
+                            )
                         }
                         startActivity(intent)
                         result.success(true)

@@ -323,8 +323,12 @@ class RealtimeService {
 
       if (currentUserId != null && message.senderId != currentUserId) {
         unawaited(NotificationSoundService.instance.playMessageChime());
+        final senderTitle = (message.senderName != null &&
+                message.senderName!.trim().isNotEmpty)
+            ? message.senderName!.trim()
+            : 'New message';
         unawaited(NotificationSoundService.instance.showMessageNotification(
-          senderName: 'New message',
+          senderName: senderTitle,
           message: message.message,
           senderId: message.senderId,
         ));

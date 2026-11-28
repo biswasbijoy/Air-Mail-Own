@@ -45,14 +45,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       CallScreen(key: _callScreenKey, session: widget.session),
       const GameScreen(),
     ];
+
+    final callState = CallService.instance.state;
+    if (callState == CallState.incoming || callState == CallState.outgoing) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _handleCallStateChanged();
+      });
+    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     CallService.instance.removeListener(_handleCallStateChanged);
-    CallService.instance.detach();
-    RealtimeService.instance.disconnect();
     super.dispose();
   }
 
@@ -62,6 +67,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       RealtimeService.instance.reconnectIfNeeded();
       _chatPageKey.currentState?.refresh();
       _callScreenKey.currentState?.refresh();
+      final callState = CallService.instance.state;
+      if (callState == CallState.incoming || callState == CallState.outgoing) {
+        _handleCallStateChanged();
+      }
     }
   }
 
@@ -91,6 +100,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _logout() async {
     unawaited(BackgroundService.stop());
+    CallService.instance.detach();
     RealtimeService.instance.disconnect();
     await SessionStore.clear();
     if (!mounted) return;
@@ -292,7 +302,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
 
-    return Scaffold(
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        BackgroundService.moveToBackground();
+      },
+      child: Scaffold(
       appBar: AppBar(
         titleSpacing: 0,
         title: Row(
@@ -430,6 +446,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         session: widget.session,
         onLogout: _logout,
       ),
-    );
+    ));
   }
 }

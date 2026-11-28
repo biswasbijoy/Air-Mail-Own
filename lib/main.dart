@@ -1,17 +1,45 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 
+import 'Model/chat_model.dart';
 import 'Screens/call_page.dart';
 import 'Screens/home_screen.dart';
+import 'Screens/indivisual_page.dart';
 import 'Screens/login_screen.dart';
 import 'services/background_service.dart';
 import 'services/call_service.dart';
 import 'services/notification_sound_service.dart';
+import 'services/realtime_service.dart';
 import 'services/session.dart';
 import 'services/settings_service.dart';
 import 'theme/app_theme.dart';
 import 'theme/theme_controller.dart';
 
 final GlobalKey<NavigatorState> rootNavigatorKey = GlobalKey<NavigatorState>();
+bool _callPageOpen = false;
+
+void _ensureCallPageOpen() {
+  if (_callPageOpen) return;
+  final navState = rootNavigatorKey.currentState;
+  if (navState != null) {
+    _callPageOpen = true;
+    navState.push(
+      MaterialPageRoute<void>(builder: (_) => const CallPage()),
+    ).whenComplete(() {
+      _callPageOpen = false;
+      final nextState = CallService.instance.state;
+      if (nextState == CallState.incoming || nextState == CallState.outgoing) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _ensureCallPageOpen();
+        });
+      }
+    });
+  } else {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _ensureCallPageOpen();
+    });
+  }
+}
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -23,18 +51,52 @@ void main() async {
     debugPrint('NotificationSoundService init failed: $e');
   }
 
+  // Pre-connect session on startup so background service & socket are immediately active
+  final savedSession = await SessionStore.load();
+  if (savedSession != null) {
+    RealtimeService.instance.connect(savedSession);
+    CallService.instance.currentUserId = savedSession.userId;
+    CallService.instance.attach();
+    unawaited(BackgroundService.start());
+  }
+
   NotificationSoundService.instance.onReturnToCall = () {
     if (CallService.instance.state != CallState.idle) {
       BackgroundService.bringToForeground();
-      rootNavigatorKey.currentState?.push(
-        MaterialPageRoute<void>(builder: (_) => const CallPage()),
-      );
+      _ensureCallPageOpen();
     }
+  };
+
+  NotificationSoundService.instance.onAnswerCall = () {
+    CallService.instance.acceptCall();
   };
 
   NotificationSoundService.instance.onDeclineCall = () {
     CallService.instance.declineCall();
   };
+
+  NotificationSoundService.instance.onOpenChat = (senderId) async {
+    BackgroundService.bringToForeground();
+    final session = await SessionStore.load();
+    if (session != null) {
+      rootNavigatorKey.currentState?.push(
+        MaterialPageRoute<void>(
+          builder: (_) => IndivisualPage(
+            chatModel: ChatModel(id: senderId, name: 'Chat'),
+            session: session,
+          ),
+        ),
+      );
+    }
+  };
+
+  CallService.instance.addListener(() {
+    final state = CallService.instance.state;
+    if (state == CallState.incoming || state == CallState.outgoing) {
+      BackgroundService.bringToForeground();
+      _ensureCallPageOpen();
+    }
+  });
 
   runApp(const MyApp());
 }

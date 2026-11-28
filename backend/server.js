@@ -310,11 +310,22 @@ async function broadcastPresence(userId, online) {
   target.emit('presence', { userId: id, online });
 }
 
-function serializeMessage(doc) {
+function serializeMessage(doc, senderUser = null) {
+  const senderId = doc.sender && doc.sender._id ? doc.sender._id.toString() : doc.sender.toString();
+  const senderName = senderUser
+    ? senderUser.name
+    : (doc.sender && doc.sender.name ? doc.sender.name : '');
+  const senderEmail = senderUser
+    ? senderUser.email
+    : (doc.sender && doc.sender.email ? doc.sender.email : '');
+  const receiverId = doc.receiver && doc.receiver._id ? doc.receiver._id.toString() : doc.receiver.toString();
+
   return {
     _id: doc._id.toString(),
-    sender: doc.sender.toString(),
-    receiver: doc.receiver.toString(),
+    sender: senderId,
+    senderName,
+    senderEmail,
+    receiver: receiverId,
     message: doc.message,
     createdAt: doc.createdAt.toISOString(),
   };
@@ -782,7 +793,8 @@ app.post('/api/messages', apiLimiter, auth, async (req, res) => {
       console.error('Auto contact error:', err.message)
     );
 
-    const payload = serializeMessage(newMessage);
+    const senderUser = await User.findById(req.userId).select(PUBLIC_USER_FIELDS).lean();
+    const payload = serializeMessage(newMessage, senderUser);
     broadcastMessage(payload);
     return res.status(201).json(payload);
   } catch (err) {
@@ -1045,6 +1057,17 @@ io.on('connection', (socket) => {
         throw new Error('You are already in a call');
       }
       if (!onlineSockets.has(receiverId)) {
+        try {
+          await CallRecord.create({
+            callId: randomUUID(),
+            caller: userId,
+            receiver: receiverId,
+            callType: 'audio',
+            status: 'missed',
+            duration: 0,
+            createdAt: new Date(),
+          });
+        } catch (_) {}
         throw new Error('User is offline');
       }
       if (userCalls.has(receiverId)) {
@@ -1219,7 +1242,8 @@ io.on('connection', (socket) => {
         console.error('Auto contact error:', err.message)
       );
 
-      const data = serializeMessage(newMessage);
+      const senderUser = await User.findById(socket.userId).select(PUBLIC_USER_FIELDS).lean();
+      const data = serializeMessage(newMessage, senderUser);
       broadcastMessage(data);
 
       if (typeof ack === 'function') ack({ ok: true, message: data });
@@ -1229,6 +1253,23 @@ io.on('connection', (socket) => {
   });
 
   (async () => {
+    try {
+      const pendingMessages = await Message.find({
+        receiver: userId,
+        readAt: null,
+      })
+        .sort({ createdAt: 1 })
+        .limit(100)
+        .populate('sender', PUBLIC_USER_FIELDS)
+        .lean();
+
+      for (const msg of pendingMessages) {
+        socket.emit('new_message', serializeMessage(msg));
+      }
+    } catch (err) {
+      console.error('Pending messages delivery error:', err.message);
+    }
+
     try {
       const related = await getRelatedUserIds(userId);
       const online = [...related].filter((id) => onlineSockets.has(id));

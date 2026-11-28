@@ -25,6 +25,8 @@ class NotificationSoundService {
 
   VoidCallback? onReturnToCall;
   VoidCallback? onDeclineCall;
+  VoidCallback? onAnswerCall;
+  void Function(String senderId)? onOpenChat;
 
   static const int callNotificationId = 8888;
   static const int messageNotificationBaseId = 1000;
@@ -56,11 +58,14 @@ class NotificationSoundService {
         settings: initSettings,
         onDidReceiveNotificationResponse: (response) {
           if (response.actionId == 'answer_call') {
+            onAnswerCall?.call();
             onReturnToCall?.call();
           } else if (response.actionId == 'decline_call') {
             onDeclineCall?.call();
           } else if (response.id == callNotificationId) {
             onReturnToCall?.call();
+          } else if (response.payload != null && response.payload!.isNotEmpty) {
+            onOpenChat?.call(response.payload!);
           }
         },
       );
@@ -320,6 +325,40 @@ class NotificationSoundService {
       );
     } catch (e) {
       debugPrint('Show call notification error: $e');
+    }
+  }
+
+  Future<void> showMissedCallNotification({required String callerName}) async {
+    try {
+      const androidDetails = AndroidNotificationDetails(
+        'airmail_calls_v2',
+        'Incoming Calls',
+        channelDescription: 'Notifications for missed calls',
+        importance: Importance.high,
+        priority: Priority.high,
+        category: AndroidNotificationCategory.missedCall,
+        showWhen: true,
+        enableVibration: true,
+        playSound: true,
+      );
+      const details = NotificationDetails(
+        android: androidDetails,
+        iOS: DarwinNotificationDetails(
+          presentAlert: true,
+          presentBadge: true,
+          presentSound: true,
+        ),
+      );
+
+      final id = messageNotificationBaseId + (++_messageCount % 50);
+      await _notifications.show(
+        id: id,
+        title: 'Missed Call',
+        body: 'Missed audio call from $callerName',
+        notificationDetails: details,
+      );
+    } catch (e) {
+      debugPrint('Show missed call notification error: $e');
     }
   }
 

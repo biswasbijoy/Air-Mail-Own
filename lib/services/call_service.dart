@@ -676,6 +676,12 @@ class CallService extends ChangeNotifier {
 
       unawaited(CallHistoryStore.addRecord(userId, record));
       RealtimeService.instance.notifyCallHistory(record);
+
+      if (status == CallStatus.missed && !isCaller) {
+        unawaited(NotificationSoundService.instance.showMissedCallNotification(
+          callerName: peer.name ?? 'AirMail User',
+        ));
+      }
     }
 
     _muted = false;
