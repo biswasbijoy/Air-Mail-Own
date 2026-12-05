@@ -7,9 +7,11 @@ const cors = require('cors');
 const { randomUUID } = require('crypto');
 const { Server } = require('socket.io');
 
-let firebaseAdmin = null;
+let firebaseApp = null;
+let firebaseMessagingApi = null;
 try {
-  firebaseAdmin = require('firebase-admin');
+  firebaseApp = require('firebase-admin/app');
+  firebaseMessagingApi = require('firebase-admin/messaging');
 } catch (err) {
   console.warn('firebase-admin is not installed; FCM push is disabled');
 }
@@ -358,7 +360,7 @@ function signToken(user) {
 let firebaseMessaging = null;
 
 function initFirebaseMessaging() {
-  if (!firebaseAdmin) return;
+  if (!firebaseApp || !firebaseMessagingApi) return;
 
   const rawServiceAccount = process.env.FIREBASE_SERVICE_ACCOUNT;
   try {
@@ -369,9 +371,9 @@ function initFirebaseMessaging() {
       const json = value.startsWith('{')
         ? JSON.parse(value)
         : JSON.parse(Buffer.from(value, 'base64').toString('utf8'));
-      credential = firebaseAdmin.credential.cert(json);
+      credential = firebaseApp.cert(json);
     } else if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
-      credential = firebaseAdmin.credential.applicationDefault();
+      credential = firebaseApp.applicationDefault();
     } else {
       console.log(
         'FCM disabled: set FIREBASE_SERVICE_ACCOUNT or GOOGLE_APPLICATION_CREDENTIALS'
@@ -379,10 +381,10 @@ function initFirebaseMessaging() {
       return;
     }
 
-    const app = firebaseAdmin.apps.length
-      ? firebaseAdmin.app()
-      : firebaseAdmin.initializeApp({ credential });
-    firebaseMessaging = firebaseAdmin.messaging(app);
+    const app = firebaseApp.getApps().length
+      ? firebaseApp.getApp()
+      : firebaseApp.initializeApp({ credential });
+    firebaseMessaging = firebaseMessagingApi.getMessaging(app);
     console.log('FCM enabled');
   } catch (err) {
     firebaseMessaging = null;
