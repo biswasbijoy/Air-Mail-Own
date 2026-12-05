@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:socket_io_client/socket_io_client.dart' as io;
 
 import '../Model/call_event.dart';
@@ -10,6 +11,7 @@ import '../Model/message_model.dart';
 import 'api_service.dart';
 import 'notification_sound_service.dart';
 import 'profile_store.dart';
+import 'push_notification_service.dart';
 import 'session.dart';
 
 class RealtimeService {
@@ -322,16 +324,26 @@ class RealtimeService {
       _messages.add(message);
 
       if (currentUserId != null && message.senderId != currentUserId) {
-        unawaited(NotificationSoundService.instance.playMessageChime());
-        final senderTitle = (message.senderName != null &&
-                message.senderName!.trim().isNotEmpty)
-            ? message.senderName!.trim()
-            : 'New message';
-        unawaited(NotificationSoundService.instance.showMessageNotification(
-          senderName: senderTitle,
-          message: message.message,
-          senderId: message.senderId,
-        ));
+        final isForeground =
+            WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+        if (!PushNotificationService.instance.isReady || isForeground) {
+          final chimeKey =
+              message.id.isEmpty ? null : 'chime:${message.id}';
+          if (chimeKey == null ||
+              NotificationSoundService.instance.claimNotification(chimeKey)) {
+            unawaited(NotificationSoundService.instance.playMessageChime());
+          }
+          final senderTitle = (message.senderName != null &&
+                  message.senderName!.trim().isNotEmpty)
+              ? message.senderName!.trim()
+              : 'New message';
+          unawaited(NotificationSoundService.instance.showMessageNotification(
+            senderName: senderTitle,
+            message: message.message,
+            senderId: message.senderId,
+            messageId: message.id.isEmpty ? null : message.id,
+          ));
+        }
       }
     });
 

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import '../Model/call_event.dart';
@@ -10,6 +11,7 @@ import 'api_service.dart';
 import 'background_service.dart';
 import 'call_history_store.dart';
 import 'notification_sound_service.dart';
+import 'push_notification_service.dart';
 import 'realtime_service.dart';
 
 enum CallState { idle, outgoing, incoming, connecting, active }
@@ -128,6 +130,27 @@ class CallService extends ChangeNotifier {
       RealtimeService.instance.endCall(callId);
     }
     unawaited(_teardown());
+  }
+
+  void handlePushIncoming(Map<String, dynamic> data) {
+    final callId = data['callId']?.toString();
+    final callerId = data['callerId']?.toString();
+    if (callId == null || callId.isEmpty) return;
+    if (callerId == null || callerId.isEmpty) return;
+    if (_callId == callId && _state != CallState.idle) return;
+    if (isBusy) return;
+
+    final caller = ChatModel(
+      id: callerId,
+      name: data['callerName']?.toString() ?? 'AirMail User',
+      email: data['callerEmail']?.toString(),
+    );
+    unawaited(_handleIncoming(CallEvent(
+      type: CallEventType.incoming,
+      callId: callId,
+      callType: data['callType']?.toString() ?? 'audio',
+      peer: caller,
+    )));
   }
 
   Future<bool> startCall(ChatModel peer) async {
@@ -409,6 +432,7 @@ class CallService extends ChangeNotifier {
     final callId = event.callId;
     final caller = event.peer;
     if (callId == null || caller?.id == null) return;
+    if (_callId == callId && _state != CallState.idle) return;
 
     if (isBusy) {
       unawaited(RealtimeService.instance.rejectCall(callId));
@@ -424,11 +448,19 @@ class CallService extends ChangeNotifier {
     _muted = false;
     _speakerOn = false;
     _armRingTimeout();
-    unawaited(BackgroundService.bringToForeground());
-    unawaited(NotificationSoundService.instance.startIncomingRingtone());
-    unawaited(NotificationSoundService.instance.showIncomingCallNotification(
-      callerName: caller?.name ?? 'AirMail User',
-    ));
+
+    final isForeground =
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+    if (!PushNotificationService.instance.isReady || isForeground) {
+      unawaited(BackgroundService.bringToForeground());
+      unawaited(NotificationSoundService.instance.startIncomingRingtone());
+      unawaited(NotificationSoundService.instance.showIncomingCallNotification(
+        callerName: caller?.name ?? 'AirMail User',
+        callId: callId,
+        callerId: caller?.id,
+        callerEmail: caller?.email,
+      ));
+    }
     notifyListeners();
   }
 

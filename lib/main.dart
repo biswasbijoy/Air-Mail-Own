@@ -9,6 +9,7 @@ import 'Screens/login_screen.dart';
 import 'services/background_service.dart';
 import 'services/call_service.dart';
 import 'services/notification_sound_service.dart';
+import 'services/push_notification_service.dart';
 import 'services/realtime_service.dart';
 import 'services/session.dart';
 import 'services/settings_service.dart';
@@ -23,9 +24,11 @@ void _ensureCallPageOpen() {
   final navState = rootNavigatorKey.currentState;
   if (navState != null) {
     _callPageOpen = true;
-    navState.push(
+    navState
+        .push(
       MaterialPageRoute<void>(builder: (_) => const CallPage()),
-    ).whenComplete(() {
+    )
+        .whenComplete(() {
       _callPageOpen = false;
       final nextState = CallService.instance.state;
       if (nextState == CallState.incoming || nextState == CallState.outgoing) {
@@ -41,8 +44,57 @@ void _ensureCallPageOpen() {
   }
 }
 
+Future<void> _openChatFromNotification(String senderId) async {
+  BackgroundService.bringToForeground();
+  final session = await SessionStore.load();
+  if (session == null) return;
+
+  void openChat() {
+    rootNavigatorKey.currentState?.push(
+      MaterialPageRoute<void>(
+        builder: (_) => IndivisualPage(
+          chatModel: ChatModel(id: senderId, name: 'Chat'),
+          session: session,
+        ),
+      ),
+    );
+  }
+
+  if (rootNavigatorKey.currentState == null) {
+    WidgetsBinding.instance.addPostFrameCallback((_) => openChat());
+  } else {
+    openChat();
+  }
+}
+
+void _handlePushCall(Map<String, dynamic> data) {
+  CallService.instance.handlePushIncoming(data);
+}
+
+Future<void> _waitForRealtimeConnection() async {
+  if (RealtimeService.instance.isConnected) return;
+
+  final completer = Completer<void>();
+  void listener() {
+    if (RealtimeService.instance.connected.value && !completer.isCompleted) {
+      completer.complete();
+    }
+  }
+
+  RealtimeService.instance.connected.addListener(listener);
+  try {
+    await completer.future.timeout(
+      const Duration(seconds: 8),
+      onTimeout: () {},
+    );
+  } finally {
+    RealtimeService.instance.connected.removeListener(listener);
+  }
+}
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  PushNotificationService.registerBackgroundHandler();
   await ThemeController.instance.loadThemeMode();
   await SettingsService.instance.loadSettings();
   try {
@@ -67,28 +119,21 @@ void main() async {
     }
   };
 
-  NotificationSoundService.instance.onAnswerCall = () {
+  NotificationSoundService.instance.onAnswerCall = () async {
+    await _waitForRealtimeConnection();
     CallService.instance.acceptCall();
   };
 
-  NotificationSoundService.instance.onDeclineCall = () {
+  NotificationSoundService.instance.onDeclineCall = () async {
+    await _waitForRealtimeConnection();
     CallService.instance.declineCall();
   };
 
-  NotificationSoundService.instance.onOpenChat = (senderId) async {
-    BackgroundService.bringToForeground();
-    final session = await SessionStore.load();
-    if (session != null) {
-      rootNavigatorKey.currentState?.push(
-        MaterialPageRoute<void>(
-          builder: (_) => IndivisualPage(
-            chatModel: ChatModel(id: senderId, name: 'Chat'),
-            session: session,
-          ),
-        ),
-      );
-    }
-  };
+  NotificationSoundService.instance.onOpenChat = _openChatFromNotification;
+  NotificationSoundService.instance.onPushCall = _handlePushCall;
+
+  PushNotificationService.instance.onOpenChat = _openChatFromNotification;
+  PushNotificationService.instance.onIncomingCall = _handlePushCall;
 
   CallService.instance.addListener(() {
     final state = CallService.instance.state;
@@ -97,6 +142,9 @@ void main() async {
       _ensureCallPageOpen();
     }
   });
+
+  NotificationSoundService.instance.processPendingLaunchPayload();
+  unawaited(PushNotificationService.instance.initialize());
 
   runApp(const MyApp());
 }

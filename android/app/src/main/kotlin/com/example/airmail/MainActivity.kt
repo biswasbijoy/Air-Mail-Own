@@ -1,10 +1,13 @@
 package com.example.airmail
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.provider.Settings
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -94,6 +97,62 @@ class MainActivity : FlutterActivity() {
                     } catch (e: Exception) {
                         result.error("ERROR", e.message, null)
                     }
+                }
+                "isIgnoringBatteryOptimizations" -> {
+                    val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+                    result.success(powerManager.isIgnoringBatteryOptimizations(packageName))
+                }
+                "requestIgnoreBatteryOptimizations" -> {
+                    try {
+                        val intent = Intent(
+                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:$packageName")
+                        )
+                        startActivity(intent)
+                        result.success(true)
+                    } catch (e: Exception) {
+                        try {
+                            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            result.success(true)
+                        } catch (e2: Exception) {
+                            result.error("ERROR", e2.message, null)
+                        }
+                    }
+                }
+                "openOemBatterySettings" -> {
+                    val candidates = listOf(
+                        Intent("com.transsion.batterylab.app_saving").setPackage("com.transsion.batterylab"),
+                        Intent("com.transsion.batterylab.other_power_save_settings").setPackage("com.transsion.batterylab"),
+                        Intent("android.settings.TRAN_POWER_SAVE"),
+                        Intent().setComponent(
+                            ComponentName(
+                                "com.transsion.phonemaster",
+                                "com.cyin.himgr.powermanager.views.activity.PowerManagerActivity"
+                            )
+                        ),
+                        Intent().setComponent(
+                            ComponentName(
+                                "com.transsion.batterylab",
+                                "com.transsion.batterylab.BatteryLab\$TranAppSavingActivity"
+                            )
+                        ),
+                        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:$packageName")
+                        )
+                    )
+
+                    for (intent in candidates) {
+                        try {
+                            if (intent.resolveActivity(packageManager) != null) {
+                                startActivity(intent)
+                                result.success(true)
+                                return@setMethodCallHandler
+                            }
+                        } catch (_: Exception) {}
+                    }
+                    result.success(false)
                 }
                 else -> result.notImplemented()
             }

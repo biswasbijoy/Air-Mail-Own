@@ -9,10 +9,13 @@ import 'package:airmail/Screens/login_screen.dart';
 import 'package:airmail/Screens/select_contact_page.dart';
 import 'package:airmail/services/background_service.dart';
 import 'package:airmail/services/call_service.dart';
+import 'package:airmail/services/push_notification_service.dart';
 import 'package:airmail/services/realtime_service.dart';
 import 'package:airmail/services/session.dart';
 import 'package:airmail/theme/app_colors.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key, required this.session});
@@ -28,7 +31,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final GlobalKey<CallScreenState> _callScreenKey = GlobalKey<CallScreenState>();
   late final List<Widget> _pages;
   int _selectedIndex = 0;
-  bool _callPageOpen = false;
 
   @override
   void initState() {
@@ -37,27 +39,22 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     RealtimeService.instance.connect(widget.session);
     CallService.instance.currentUserId = widget.session.userId;
     CallService.instance.attach();
-    CallService.instance.addListener(_handleCallStateChanged);
     unawaited(BackgroundService.start());
+    unawaited(PushNotificationService.instance.registerForSession(widget.session));
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(_maybeShowBatteryPrompt());
+    });
     _pages = [
       ChatPage(key: _chatPageKey, session: widget.session),
       SelectContact(session: widget.session),
       CallScreen(key: _callScreenKey, session: widget.session),
       const GameScreen(),
     ];
-
-    final callState = CallService.instance.state;
-    if (callState == CallState.incoming || callState == CallState.outgoing) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        _handleCallStateChanged();
-      });
-    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    CallService.instance.removeListener(_handleCallStateChanged);
     super.dispose();
   }
 
@@ -67,41 +64,65 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       RealtimeService.instance.reconnectIfNeeded();
       _chatPageKey.currentState?.refresh();
       _callScreenKey.currentState?.refresh();
-      final callState = CallService.instance.state;
-      if (callState == CallState.incoming || callState == CallState.outgoing) {
-        _handleCallStateChanged();
-      }
     }
   }
 
-  void _handleCallStateChanged() {
-    if (!mounted || _callPageOpen) return;
+  Future<void> _maybeShowBatteryPrompt() async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
 
-    final state = CallService.instance.state;
-    if (state != CallState.outgoing && state != CallState.incoming) return;
+    const promptKey = 'airmail.battery_prompt_shown';
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getBool(promptKey) == true) return;
 
-    if (state == CallState.incoming) {
-      unawaited(BackgroundService.bringToForeground());
+    final ignoring =
+        await BackgroundService.isIgnoringBatteryOptimizations();
+    if (ignoring) {
+      await prefs.setBool(promptKey, true);
+      return;
     }
+    if (!mounted) return;
 
-    _callPageOpen = true;
-    final route = MaterialPageRoute<void>(builder: (_) => const CallPage());
-    Navigator.of(context).push(route).whenComplete(() {
-      _callPageOpen = false;
-      _callScreenKey.currentState?.refresh();
-      final nextState = CallService.instance.state;
-      if (nextState == CallState.outgoing || nextState == CallState.incoming) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          _handleCallStateChanged();
-        });
-      }
-    });
+    final action = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Keep AirMail connected'),
+        content: const Text(
+          'Infinix, Tecno, and itel devices can freeze background apps. '
+          'Allow AirMail to run without battery restrictions and enable '
+          'auto-start/Hiber exceptions so calls and messages arrive.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop('later'),
+            child: const Text('Later'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop('oem'),
+            child: const Text('Hiber settings'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop('battery'),
+            child: const Text('Allow background'),
+          ),
+        ],
+      ),
+    );
+
+    await prefs.setBool(promptKey, true);
+    if (!mounted) return;
+
+    if (action == 'battery') {
+      await BackgroundService.requestIgnoreBatteryOptimizations();
+    } else if (action == 'oem') {
+      await BackgroundService.openOemBatterySettings();
+    }
   }
 
   Future<void> _logout() async {
     unawaited(BackgroundService.stop());
     CallService.instance.detach();
     RealtimeService.instance.disconnect();
+    await PushNotificationService.instance.unregisterForSession(widget.session);
     await SessionStore.clear();
     if (!mounted) return;
     Navigator.of(context).pushAndRemoveUntil(

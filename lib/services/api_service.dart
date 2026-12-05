@@ -206,14 +206,26 @@ class ApiService {
     if (data is! List) return [];
     return data
         .whereType<Map>()
-        .map((item) =>
-            CallRecordModel.fromJson(Map<String, dynamic>.from(item)))
+        .map(
+            (item) => CallRecordModel.fromJson(Map<String, dynamic>.from(item)))
         .toList();
   }
 
   Future<bool> clearCallHistory() async {
     final data = await _delete('/api/calls');
     return data is Map && data['cleared'] == true;
+  }
+
+  Future<void> registerPushToken(String token) async {
+    await _post('/api/push/register', {'token': token});
+  }
+
+  Future<void> unregisterPushToken(String token) async {
+    await _post('/api/push/unregister', {'token': token});
+  }
+
+  Future<void> rejectCall(String callId) async {
+    await _post('/api/calls/${Uri.encodeComponent(callId)}/reject', const {});
   }
 
   Future<void> updateProfile({String? avatar}) async {

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
@@ -7,8 +8,11 @@ import 'package:image_picker/image_picker.dart';
 import '../DesignUI/app_avatar.dart';
 import '../Screens/login_screen.dart';
 import '../services/api_service.dart';
+import '../services/background_service.dart';
 import '../services/call_history_store.dart';
+import '../services/call_service.dart';
 import '../services/profile_store.dart';
+import '../services/push_notification_service.dart';
 import '../services/realtime_service.dart';
 import '../services/session.dart';
 import '../services/settings_service.dart';
@@ -27,12 +31,31 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   final SettingsService _settings = SettingsService.instance;
   bool _clearingCallHistory = false;
+  bool _ignoringBatteryOptimizations = false;
 
   @override
   void initState() {
     super.initState();
     _settings.loadSettings();
     ProfileStore.instance.init();
+    unawaited(_loadBatteryStatus());
+  }
+
+  Future<void> _loadBatteryStatus() async {
+    final ignoring = await BackgroundService.isIgnoringBatteryOptimizations();
+    if (mounted) {
+      setState(() => _ignoringBatteryOptimizations = ignoring);
+    }
+  }
+
+  Future<void> _requestBatteryExemption() async {
+    await BackgroundService.requestIgnoreBatteryOptimizations();
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    await _loadBatteryStatus();
+  }
+
+  Future<void> _openOemBatterySettings() async {
+    await BackgroundService.openOemBatterySettings();
   }
 
   Future<void> _pickImage(ImageSource source) async {
@@ -242,7 +265,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     if (confirm != true || !mounted) return;
 
+    unawaited(BackgroundService.stop());
+    CallService.instance.detach();
     RealtimeService.instance.disconnect();
+    await PushNotificationService.instance.unregisterForSession(widget.session);
     await SessionStore.clear();
     if (!mounted) return;
     Navigator.of(context).pushAndRemoveUntil(
@@ -510,6 +536,49 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                 ],
               ),
+
+              if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) ...[
+                _buildSectionHeader(context, 'Background reliability'),
+                _buildCard(
+                  children: [
+                    ListTile(
+                      leading: Icon(
+                        _ignoringBatteryOptimizations
+                            ? Icons.battery_saver
+                            : Icons.battery_alert_outlined,
+                      ),
+                      title: const Text('Battery optimization'),
+                      subtitle: Text(
+                        _ignoringBatteryOptimizations
+                            ? 'AirMail can run in the background'
+                            : 'May block incoming messages and calls',
+                      ),
+                      trailing: TextButton(
+                        onPressed: _ignoringBatteryOptimizations
+                            ? null
+                            : _requestBatteryExemption,
+                        child: Text(
+                          _ignoringBatteryOptimizations ? 'Allowed' : 'Allow',
+                        ),
+                      ),
+                    ),
+                    Divider(
+                      height: 1,
+                      indent: 56,
+                      color: scheme.outlineVariant.withValues(alpha: 0.2),
+                    ),
+                    ListTile(
+                      leading: const Icon(Icons.phonelink_lock_outlined),
+                      title: const Text('Hiber / Auto-start'),
+                      subtitle: const Text(
+                        'Allow AirMail to stay active on Infinix, Tecno, and itel',
+                      ),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: _openOemBatterySettings,
+                    ),
+                  ],
+                ),
+              ],
 
               // Chat & Calling Section
               _buildSectionHeader(context, 'Chat & Calling'),

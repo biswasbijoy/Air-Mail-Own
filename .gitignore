@@ -48,3 +48,7 @@ app.*.map.json
 backend/node_modules/
 backend/.env
 .env
+backend/service-account*.json
+
+# Firebase Android config (contains project identifiers, keep out of git)
+android/app/google-services.json

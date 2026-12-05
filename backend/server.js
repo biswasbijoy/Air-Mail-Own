@@ -7,6 +7,13 @@ const cors = require('cors');
 const { randomUUID } = require('crypto');
 const { Server } = require('socket.io');
 
+let firebaseAdmin = null;
+try {
+  firebaseAdmin = require('firebase-admin');
+} catch (err) {
+  console.warn('firebase-admin is not installed; FCM push is disabled');
+}
+
 const PORT = Number(process.env.PORT) || 5000;
 const MONGODB_URI = process.env.MONGODB_URI;
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -62,6 +69,7 @@ const userSchema = new mongoose.Schema(
     },
     password: { type: String, required: true },
     avatar: { type: String, default: '' },
+    fcmTokens: { type: [String], default: [] },
     createdAt: { type: Date, default: Date.now },
   },
   { versionKey: false }
@@ -109,6 +117,7 @@ const callSchema = new mongoose.Schema(
       default: 'completed',
     },
     duration: { type: Number, default: 0 },
+    hiddenFor: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
     createdAt: { type: Date, default: Date.now, index: true },
   },
   { versionKey: false }
@@ -222,12 +231,23 @@ function endActiveCall(callId, reason, exceptUserId = null) {
         reason,
       });
     }
-    return;
+  } else {
+    io.to(`user:${call.callerId}`)
+      .to(`user:${call.receiverId}`)
+      .emit('call_ended', { callId, reason });
   }
 
-  io.to(`user:${call.callerId}`)
-    .to(`user:${call.receiverId}`)
-    .emit('call_ended', { callId, reason });
+  const endedPayload = { type: 'call_ended', callId, reason };
+  sendPushToUser(call.receiverId, {
+    data: endedPayload,
+    highPriority: true,
+  }).catch(() => {});
+  if (call.callerId !== exceptUserId) {
+    sendPushToUser(call.callerId, {
+      data: endedPayload,
+      highPriority: true,
+    }).catch(() => {});
+  }
 }
 
 async function recordCallHistory(call, reason) {
@@ -333,6 +353,118 @@ function serializeMessage(doc, senderUser = null) {
 
 function signToken(user) {
   return jwt.sign({ id: user._id.toString() }, JWT_SECRET, { expiresIn: TOKEN_TTL });
+}
+
+let firebaseMessaging = null;
+
+function initFirebaseMessaging() {
+  if (!firebaseAdmin) return;
+
+  const rawServiceAccount = process.env.FIREBASE_SERVICE_ACCOUNT;
+  try {
+    let credential = null;
+
+    if (rawServiceAccount && rawServiceAccount.trim()) {
+      const value = rawServiceAccount.trim();
+      const json = value.startsWith('{')
+        ? JSON.parse(value)
+        : JSON.parse(Buffer.from(value, 'base64').toString('utf8'));
+      credential = firebaseAdmin.credential.cert(json);
+    } else if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
+      credential = firebaseAdmin.credential.applicationDefault();
+    } else {
+      console.log(
+        'FCM disabled: set FIREBASE_SERVICE_ACCOUNT or GOOGLE_APPLICATION_CREDENTIALS'
+      );
+      return;
+    }
+
+    const app = firebaseAdmin.apps.length
+      ? firebaseAdmin.app()
+      : firebaseAdmin.initializeApp({ credential });
+    firebaseMessaging = firebaseAdmin.messaging(app);
+    console.log('FCM enabled');
+  } catch (err) {
+    firebaseMessaging = null;
+    console.error('FCM initialization failed:', err.message);
+  }
+}
+
+const INVALID_FCM_TOKEN_CODES = new Set([
+  'messaging/registration-token-not-registered',
+  'messaging/invalid-registration-token',
+  'messaging/invalid-argument',
+]);
+
+async function sendPushToUser(
+  userId,
+  {
+    data = {},
+    notification = null,
+    channelId = null,
+    highPriority = false,
+    ttl = null,
+    collapseKey = null,
+  } = {}
+) {
+  if (!firebaseMessaging) return;
+
+  try {
+    const user = await User.findById(userId).select('fcmTokens').lean();
+    const tokens = [
+      ...new Set(
+        (user && Array.isArray(user.fcmTokens) ? user.fcmTokens : []).filter(
+          (token) => typeof token === 'string' && token.length > 0
+        )
+      ),
+    ];
+    if (tokens.length === 0) return;
+
+    const stringData = {};
+    for (const [key, value] of Object.entries(data)) {
+      if (value === undefined || value === null) continue;
+      stringData[key] = String(value);
+    }
+
+    const message = {
+      tokens,
+      data: stringData,
+      android: {
+        priority: highPriority ? 'high' : 'normal',
+      },
+    };
+
+    if (notification) {
+      message.notification = {
+        title: notification.title || 'AirMail',
+        body: notification.body || '',
+      };
+    }
+    if (ttl !== null) message.android.ttl = ttl;
+    if (collapseKey) message.android.collapseKey = collapseKey;
+    if (channelId) {
+      message.android.notification = { channelId };
+    }
+
+    const response = await firebaseMessaging.sendEachForMulticast(message);
+    const invalidTokens = [];
+    response.responses.forEach((result, index) => {
+      if (result.success) return;
+      const code = result.error && result.error.code;
+      if (INVALID_FCM_TOKEN_CODES.has(code)) {
+        invalidTokens.push(tokens[index]);
+      }
+    });
+
+    if (invalidTokens.length > 0) {
+      await User.updateOne(
+        { _id: userId },
+        { $pull: { fcmTokens: { $in: invalidTokens } } }
+      );
+    }
+  } catch (err) {
+    console.error('FCM send error:', err.message);
+  }
 }
 
 function auth(req, res, next) {
@@ -538,6 +670,38 @@ app.get('/api/auth/me', auth, async (req, res) => {
     return res.json({ user: publicUser(user) });
   } catch (err) {
     console.error('Me error:', err.message);
+    return res.status(500).json({ message: 'Server error' });
+  }
+});
+
+app.post('/api/push/register', apiLimiter, auth, async (req, res) => {
+  const token = typeof req.body.token === 'string' ? req.body.token.trim() : '';
+
+  if (token.length < 20 || token.length > 4096) {
+    return res.status(400).json({ message: 'Invalid push token' });
+  }
+
+  try {
+    await User.updateOne({ _id: req.userId }, { $addToSet: { fcmTokens: token } });
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('Push token register error:', err.message);
+    return res.status(500).json({ message: 'Server error' });
+  }
+});
+
+app.post('/api/push/unregister', apiLimiter, auth, async (req, res) => {
+  const token = typeof req.body.token === 'string' ? req.body.token.trim() : '';
+
+  if (token.length === 0) {
+    return res.status(400).json({ message: 'Invalid push token' });
+  }
+
+  try {
+    await User.updateOne({ _id: req.userId }, { $pull: { fcmTokens: token } });
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('Push token unregister error:', err.message);
     return res.status(500).json({ message: 'Server error' });
   }
 });
@@ -796,6 +960,24 @@ app.post('/api/messages', apiLimiter, auth, async (req, res) => {
     const senderUser = await User.findById(req.userId).select(PUBLIC_USER_FIELDS).lean();
     const payload = serializeMessage(newMessage, senderUser);
     broadcastMessage(payload);
+    sendPushToUser(receiverId, {
+      notification: {
+        title: senderUser && senderUser.name ? senderUser.name : 'New message',
+        body: text,
+      },
+      data: {
+        type: 'message',
+        messageId: newMessage._id.toString(),
+        senderId: req.userId.toString(),
+        senderName: senderUser ? senderUser.name : '',
+        senderEmail: senderUser ? senderUser.email : '',
+        receiverId: receiverId.toString(),
+        message: text,
+        createdAt: newMessage.createdAt.toISOString(),
+      },
+      channelId: 'airmail_messages_v2',
+      highPriority: true,
+    }).catch(() => {});
     return res.status(201).json(payload);
   } catch (err) {
     console.error('Send message error:', err.message);
@@ -853,6 +1035,7 @@ app.get('/api/calls', apiLimiter, auth, async (req, res) => {
   try {
     const records = await CallRecord.find({
       $or: [{ caller: req.userId }, { receiver: req.userId }],
+      hiddenFor: { $ne: req.userId },
     })
       .sort({ createdAt: -1 })
       .limit(50)
@@ -894,14 +1077,32 @@ app.get('/api/calls', apiLimiter, auth, async (req, res) => {
 
 app.delete('/api/calls', apiLimiter, auth, async (req, res) => {
   try {
-    await CallRecord.deleteMany({
-      $or: [{ caller: req.userId }, { receiver: req.userId }],
-    });
+    await CallRecord.updateMany(
+      {
+        $or: [{ caller: req.userId }, { receiver: req.userId }],
+      },
+      { $addToSet: { hiddenFor: req.userId } }
+    );
     return res.json({ cleared: true });
   } catch (err) {
     console.error('Clear call history error:', err.message);
     return res.status(500).json({ message: 'Server error' });
   }
+});
+
+app.post('/api/calls/:callId/reject', apiLimiter, auth, async (req, res) => {
+  const callId = req.params.callId;
+  const call = typeof callId === 'string' ? activeCalls.get(callId) : null;
+
+  if (!call || call.receiverId !== req.userId) {
+    return res.status(404).json({ message: 'Call is no longer available' });
+  }
+  if (call.acceptedAt) {
+    return res.status(409).json({ message: 'Call already answered' });
+  }
+
+  endActiveCall(callId, 'Declined');
+  return res.json({ ok: true });
 });
 
 app.use((req, res) => {
@@ -1056,7 +1257,31 @@ io.on('connection', (socket) => {
       if (userCalls.has(userId)) {
         throw new Error('You are already in a call');
       }
-      if (!onlineSockets.has(receiverId)) {
+      if (userCalls.has(receiverId)) {
+        throw new Error('User is already in a call');
+      }
+
+      const [caller, receiver, related, receiverDoc] = await Promise.all([
+        User.findById(userId).select(PUBLIC_USER_FIELDS).lean(),
+        User.findById(receiverId).select(PUBLIC_USER_FIELDS).lean(),
+        getRelatedUserIds(userId),
+        User.findById(receiverId).select('fcmTokens').lean(),
+      ]);
+
+      if (!caller || !receiver) throw new Error('User not found');
+      if (!related.has(receiverId)) {
+        throw new Error('You cannot call this user');
+      }
+      if (userCalls.has(userId) || userCalls.has(receiverId)) {
+        throw new Error('User is already in a call');
+      }
+
+      const receiverHasPush = Boolean(
+        receiverDoc &&
+          Array.isArray(receiverDoc.fcmTokens) &&
+          receiverDoc.fcmTokens.length > 0
+      );
+      if (!onlineSockets.has(receiverId) && !receiverHasPush) {
         try {
           await CallRecord.create({
             callId: randomUUID(),
@@ -1069,23 +1294,6 @@ io.on('connection', (socket) => {
           });
         } catch (_) {}
         throw new Error('User is offline');
-      }
-      if (userCalls.has(receiverId)) {
-        throw new Error('User is already in a call');
-      }
-
-      const [caller, receiver, related] = await Promise.all([
-        User.findById(userId).select(PUBLIC_USER_FIELDS).lean(),
-        User.findById(receiverId).select(PUBLIC_USER_FIELDS).lean(),
-        getRelatedUserIds(userId),
-      ]);
-
-      if (!caller || !receiver) throw new Error('User not found');
-      if (!related.has(receiverId)) {
-        throw new Error('You cannot call this user');
-      }
-      if (userCalls.has(userId) || userCalls.has(receiverId)) {
-        throw new Error('User is already in a call');
       }
 
       const call = {
@@ -1102,16 +1310,35 @@ io.on('connection', (socket) => {
       userCalls.set(userId, call.callId);
       userCalls.set(receiverId, call.callId);
 
-      io.to(`user:${receiverId}`).emit('call_incoming', {
-        callId: call.callId,
-        callType: call.callType,
-        caller: {
-          id: userId,
-          name: caller.name,
-          email: caller.email,
-        },
-      });
+      if (onlineSockets.has(receiverId)) {
+        io.to(`user:${receiverId}`).emit('call_incoming', {
+          callId: call.callId,
+          callType: call.callType,
+          caller: {
+            id: userId,
+            name: caller.name,
+            email: caller.email,
+          },
+        });
+      }
       armCallTimeout(call);
+
+      if (receiverHasPush) {
+        sendPushToUser(receiverId, {
+          data: {
+            type: 'call',
+            callId: call.callId,
+            callType: call.callType,
+            callerId: userId,
+            callerName: caller.name,
+            callerEmail: caller.email,
+            createdAt: call.createdAt.toISOString(),
+          },
+          highPriority: true,
+          ttl: CALL_RING_TIMEOUT_MS,
+          collapseKey: `airmail-call-${call.callId}`,
+        }).catch(() => {});
+      }
 
       reply({ ok: true, callId: call.callId, callType: call.callType });
     } catch (err) {
@@ -1245,6 +1472,24 @@ io.on('connection', (socket) => {
       const senderUser = await User.findById(socket.userId).select(PUBLIC_USER_FIELDS).lean();
       const data = serializeMessage(newMessage, senderUser);
       broadcastMessage(data);
+      sendPushToUser(receiverId, {
+        notification: {
+          title: senderUser && senderUser.name ? senderUser.name : 'New message',
+          body: text,
+        },
+        data: {
+          type: 'message',
+          messageId: newMessage._id.toString(),
+          senderId: socket.userId.toString(),
+          senderName: senderUser ? senderUser.name : '',
+          senderEmail: senderUser ? senderUser.email : '',
+          receiverId: receiverId.toString(),
+          message: text,
+          createdAt: newMessage.createdAt.toISOString(),
+        },
+        channelId: 'airmail_messages_v2',
+        highPriority: true,
+      }).catch(() => {});
 
       if (typeof ack === 'function') ack({ ok: true, message: data });
     } catch (err) {
@@ -1271,6 +1516,29 @@ io.on('connection', (socket) => {
     }
 
     try {
+      const callId = userCalls.get(userId);
+      const call = callId ? activeCalls.get(callId) : null;
+      if (call && call.receiverId === userId && !call.acceptedAt) {
+        const caller = await User.findById(call.callerId)
+          .select(PUBLIC_USER_FIELDS)
+          .lean();
+        if (caller) {
+          socket.emit('call_incoming', {
+            callId: call.callId,
+            callType: call.callType,
+            caller: {
+              id: call.callerId,
+              name: caller.name,
+              email: caller.email,
+            },
+          });
+        }
+      }
+    } catch (err) {
+      console.error('Pending call delivery error:', err.message);
+    }
+
+    try {
       const related = await getRelatedUserIds(userId);
       const online = [...related].filter((id) => onlineSockets.has(id));
       socket.emit('presence_state', { online });
@@ -1294,6 +1562,7 @@ function broadcastMessage(payload) {
 }
 
 function startServer() {
+  initFirebaseMessaging();
   server.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);
   });

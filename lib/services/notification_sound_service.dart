@@ -1,18 +1,21 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
-import 'dart:typed_data';
+import 'dart:ui';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
+import 'api_service.dart';
+import 'session.dart';
 import 'settings_service.dart';
 
 class NotificationSoundService {
   NotificationSoundService._();
-  static final NotificationSoundService instance =
-      NotificationSoundService._();
+  static final NotificationSoundService instance = NotificationSoundService._();
 
   final FlutterLocalNotificationsPlugin _notifications =
       FlutterLocalNotificationsPlugin();
@@ -27,21 +30,25 @@ class NotificationSoundService {
   VoidCallback? onDeclineCall;
   VoidCallback? onAnswerCall;
   void Function(String senderId)? onOpenChat;
+  void Function(Map<String, dynamic> data)? onPushCall;
 
   static const int callNotificationId = 8888;
   static const int messageNotificationBaseId = 1000;
   static int _messageCount = 0;
 
+  final Set<String> _claimedNotifications = <String>{};
+  String? _pendingPayload;
+  String? _pendingActionId;
+
   static Uint8List? _ringtoneWav;
   static Uint8List? _chimeWav;
   static Uint8List? _ringbackWav;
 
-  Future<void> init() async {
+  Future<void> init({bool requestPermissions = true}) async {
     if (_initialized) return;
 
     try {
-      const androidInit =
-          AndroidInitializationSettings('@mipmap/ic_launcher');
+      const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
       const darwinInit = DarwinInitializationSettings(
         requestAlertPermission: true,
         requestBadgePermission: true,
@@ -57,6 +64,7 @@ class NotificationSoundService {
       await _notifications.initialize(
         settings: initSettings,
         onDidReceiveNotificationResponse: (response) {
+          _handlePayload(response.payload);
           if (response.actionId == 'answer_call') {
             onAnswerCall?.call();
             onReturnToCall?.call();
@@ -64,18 +72,30 @@ class NotificationSoundService {
             onDeclineCall?.call();
           } else if (response.id == callNotificationId) {
             onReturnToCall?.call();
-          } else if (response.payload != null && response.payload!.isNotEmpty) {
-            onOpenChat?.call(response.payload!);
           }
         },
+        onDidReceiveBackgroundNotificationResponse: notificationTapBackground,
       );
+
+      try {
+        final launchDetails =
+            await _notifications.getNotificationAppLaunchDetails();
+        if (launchDetails?.didNotificationLaunchApp == true) {
+          _pendingPayload = launchDetails?.notificationResponse?.payload;
+          _pendingActionId = launchDetails?.notificationResponse?.actionId;
+        }
+      } catch (e) {
+        debugPrint('Notification launch details error: $e');
+      }
 
       if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
         try {
-          final androidImpl = _notifications
-              .resolvePlatformSpecificImplementation<
+          final androidImpl =
+              _notifications.resolvePlatformSpecificImplementation<
                   AndroidFlutterLocalNotificationsPlugin>();
-          await androidImpl?.requestNotificationsPermission();
+          if (requestPermissions) {
+            await androidImpl?.requestNotificationsPermission();
+          }
 
           await androidImpl?.createNotificationChannel(
             const AndroidNotificationChannel(
@@ -120,6 +140,56 @@ class NotificationSoundService {
     } catch (e) {
       debugPrint('NotificationSoundService init error: $e');
     }
+  }
+
+  void processPendingLaunchPayload() {
+    final payload = _pendingPayload;
+    final actionId = _pendingActionId;
+    _pendingPayload = null;
+    _pendingActionId = null;
+
+    _handlePayload(payload);
+    if (actionId == 'answer_call') {
+      onAnswerCall?.call();
+      onReturnToCall?.call();
+    } else if (actionId == 'decline_call') {
+      onDeclineCall?.call();
+    } else if (payload != null && payload.isNotEmpty) {
+      onReturnToCall?.call();
+    }
+  }
+
+  bool claimNotification(String key) {
+    if (_claimedNotifications.contains(key)) return false;
+    _claimedNotifications.add(key);
+    if (_claimedNotifications.length > 200) {
+      _claimedNotifications.remove(_claimedNotifications.first);
+    }
+    return true;
+  }
+
+  void _handlePayload(String? payload) {
+    if (payload == null || payload.isEmpty) return;
+
+    if (payload.startsWith('{')) {
+      try {
+        final decoded = jsonDecode(payload);
+        if (decoded is Map) {
+          final data = Map<String, dynamic>.from(decoded);
+          if (data['type']?.toString() == 'call') {
+            onPushCall?.call(data);
+            return;
+          }
+          final senderId = data['senderId']?.toString();
+          if (senderId != null && senderId.isNotEmpty) {
+            onOpenChat?.call(senderId);
+          }
+          return;
+        }
+      } catch (_) {}
+    }
+
+    onOpenChat?.call(payload);
   }
 
   // --- Sound & Ringtone Handling ---
@@ -242,8 +312,14 @@ class NotificationSoundService {
     required String senderName,
     required String message,
     String? senderId,
+    String? messageId,
   }) async {
     if (!SettingsService.instance.notifications) return;
+    if (messageId != null &&
+        messageId.isNotEmpty &&
+        !claimNotification('message:$messageId')) {
+      return;
+    }
 
     try {
       const androidDetails = AndroidNotificationDetails(
@@ -281,7 +357,29 @@ class NotificationSoundService {
     }
   }
 
-  Future<void> showIncomingCallNotification({required String callerName}) async {
+  Future<void> showIncomingCallNotification({
+    required String callerName,
+    String? callId,
+    String? callerId,
+    String? callerEmail,
+  }) async {
+    if (callId != null &&
+        callId.isNotEmpty &&
+        !claimNotification('call:$callId')) {
+      return;
+    }
+
+    final payload = callId == null || callId.isEmpty
+        ? null
+        : jsonEncode({
+            'type': 'call',
+            'callId': callId,
+            'callerId': callerId ?? '',
+            'callerName': callerName,
+            'callerEmail': callerEmail ?? '',
+            'callType': 'audio',
+          });
+
     try {
       const androidDetails = AndroidNotificationDetails(
         'airmail_calls_v2',
@@ -322,6 +420,7 @@ class NotificationSoundService {
         title: 'Incoming Call',
         body: '$callerName is calling you on AirMail',
         notificationDetails: details,
+        payload: payload,
       );
     } catch (e) {
       debugPrint('Show call notification error: $e');
@@ -492,4 +591,34 @@ class NotificationSoundService {
 
     return byteData.buffer.asUint8List();
   }
+}
+
+@pragma('vm:entry-point')
+void notificationTapBackground(NotificationResponse response) {
+  unawaited(_handleBackgroundNotificationResponse(response));
+}
+
+Future<void> _handleBackgroundNotificationResponse(
+  NotificationResponse response,
+) async {
+  if (response.actionId != 'decline_call') return;
+
+  final payload = response.payload;
+  if (payload == null || payload.isEmpty) return;
+
+  WidgetsFlutterBinding.ensureInitialized();
+  DartPluginRegistrant.ensureInitialized();
+
+  try {
+    final decoded = jsonDecode(payload);
+    if (decoded is! Map) return;
+
+    final callId = decoded['callId']?.toString();
+    if (callId == null || callId.isEmpty) return;
+
+    final session = await SessionStore.load();
+    if (session == null) return;
+
+    await ApiService(token: session.token).rejectCall(callId);
+  } catch (_) {}
 }
