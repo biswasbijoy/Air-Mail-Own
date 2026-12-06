@@ -97,15 +97,44 @@ class NotificationSoundService {
             await androidImpl?.requestNotificationsPermission();
           }
 
+          await androidImpl?.deleteNotificationChannel(
+              channelId: 'airmail_calls_v1');
+          await androidImpl?.deleteNotificationChannel(
+              channelId: 'airmail_calls_v2');
           await androidImpl?.createNotificationChannel(
-            const AndroidNotificationChannel(
-              'airmail_calls_v2',
+            AndroidNotificationChannel(
+              'airmail_calls_v3',
               'Incoming Calls',
-              description: 'Notifications for incoming calls',
+              description: 'Ringing notifications for incoming calls',
               importance: Importance.max,
               playSound: true,
+              sound: const RawResourceAndroidNotificationSound('call_ringtone'),
               enableVibration: true,
+              vibrationPattern:
+                  Int64List.fromList(<int>[0, 700, 400, 700, 1300]),
               enableLights: true,
+              audioAttributesUsage: AudioAttributesUsage.notificationRingtone,
+            ),
+          );
+          await androidImpl?.createNotificationChannel(
+            const AndroidNotificationChannel(
+              'airmail_missed_calls_v1',
+              'Missed Calls',
+              description: 'Notifications for missed calls',
+              importance: Importance.high,
+              playSound: true,
+              enableVibration: true,
+            ),
+          );
+          await androidImpl?.createNotificationChannel(
+            const AndroidNotificationChannel(
+              'airmail_active_call_v1',
+              'Call Status',
+              description: 'Ongoing call status notifications',
+              importance: Importance.low,
+              playSound: false,
+              enableVibration: false,
+              showBadge: false,
             ),
           );
           await androidImpl?.createNotificationChannel(
@@ -209,8 +238,9 @@ class NotificationSoundService {
       HapticFeedback.vibrate();
     }
 
-    // Play ringtone audio if enabled
-    if (settings.sound) {
+    // Play ringtone audio if enabled. On Android the call notification
+    // channel plays the long ringtone, so only in-app platforms play here.
+    if (settings.sound && defaultTargetPlatform != TargetPlatform.android) {
       try {
         _ringPlayer = AudioPlayer();
         await _ringPlayer?.setAudioContext(
@@ -382,9 +412,9 @@ class NotificationSoundService {
 
     try {
       const androidDetails = AndroidNotificationDetails(
-        'airmail_calls_v2',
+        'airmail_calls_v3',
         'Incoming Calls',
-        channelDescription: 'Notifications for incoming calls',
+        channelDescription: 'Ringing notifications for incoming calls',
         importance: Importance.max,
         priority: Priority.max,
         category: AndroidNotificationCategory.call,
@@ -430,8 +460,8 @@ class NotificationSoundService {
   Future<void> showMissedCallNotification({required String callerName}) async {
     try {
       const androidDetails = AndroidNotificationDetails(
-        'airmail_calls_v2',
-        'Incoming Calls',
+        'airmail_missed_calls_v1',
+        'Missed Calls',
         channelDescription: 'Notifications for missed calls',
         importance: Importance.high,
         priority: Priority.high,
@@ -467,14 +497,17 @@ class NotificationSoundService {
   }) async {
     try {
       final androidDetails = AndroidNotificationDetails(
-        'airmail_calls_v2',
-        'Active Call',
-        channelDescription: 'Ongoing audio call in progress',
+        'airmail_active_call_v1',
+        'Call Status',
+        channelDescription: 'Ongoing call status notifications',
         importance: Importance.low,
         priority: Priority.low,
         category: AndroidNotificationCategory.call,
         ongoing: true,
         autoCancel: false,
+        onlyAlertOnce: true,
+        playSound: false,
+        enableVibration: false,
         showWhen: false,
       );
       final details = NotificationDetails(

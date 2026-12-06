@@ -215,6 +215,7 @@ class CallService extends ChangeNotifier {
 
     _state = CallState.connecting;
     NotificationSoundService.instance.stopAllSounds();
+    await NotificationSoundService.instance.cancelCallNotification();
     unawaited(NotificationSoundService.instance.showActiveCallNotification(
       peerName: _peer?.name ?? 'AirMail User',
       durationText: 'Connecting...',
