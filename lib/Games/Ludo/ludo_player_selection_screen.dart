@@ -1,7 +1,10 @@
 import 'package:flutter/material.dart';
 
+import '../../services/ludo_online_service.dart';
 import '../../theme/app_colors.dart';
 import 'ludo_game.dart';
+import 'ludo_invitations_screen.dart';
+import 'ludo_online_lobby_screen.dart';
 
 class LudoPlayerSelectionScreen extends StatefulWidget {
   const LudoPlayerSelectionScreen({super.key});
@@ -51,6 +54,27 @@ class _LudoPlayerSelectionScreenState extends State<LudoPlayerSelectionScreen> {
     );
   }
 
+  void _startOnlineGame() {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => LudoOnlineLobbyScreen(
+          targetPlayerCount: _selectedCount,
+        ),
+      ),
+    );
+  }
+
+  void _openInvitations() {
+    final openFromRoot = LudoOnlineService.instance.onOpenInvitations;
+    if (openFromRoot != null) {
+      openFromRoot();
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => const LudoInvitationsScreen()),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -59,6 +83,23 @@ class _LudoPlayerSelectionScreenState extends State<LudoPlayerSelectionScreen> {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Ludo Multiplayer'),
+        actions: [
+          ValueListenableBuilder(
+            valueListenable: LudoOnlineService.instance.invitations,
+            builder: (context, invitations, _) {
+              final count = LudoOnlineService.instance.activeInvitations.length;
+              return IconButton(
+                tooltip: 'Invitations',
+                onPressed: _openInvitations,
+                icon: Badge.count(
+                  count: count,
+                  isLabelVisible: count > 0,
+                  child: const Icon(Icons.mark_email_unread_outlined),
+                ),
+              );
+            },
+          ),
+        ],
       ),
       body: SafeArea(
         child: Column(
@@ -105,7 +146,7 @@ class _LudoPlayerSelectionScreenState extends State<LudoPlayerSelectionScreen> {
                         ),
                         const SizedBox(height: 6),
                         Text(
-                          'Select how many players will join this local match',
+                          'Select how many players will join this match',
                           textAlign: TextAlign.center,
                           style: TextStyle(
                             fontSize: 14,
@@ -132,28 +173,52 @@ class _LudoPlayerSelectionScreenState extends State<LudoPlayerSelectionScreen> {
               child: Center(
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 480),
-                  child: ElevatedButton(
-                    onPressed: _startGame,
-                    style: ElevatedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 16),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(16),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      ElevatedButton(
+                        onPressed: _startGame,
+                        style: ElevatedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 16),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(16),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            const Text(
+                              'Start Game',
+                              style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            const Icon(Icons.arrow_forward_rounded, size: 20),
+                          ],
+                        ),
                       ),
-                    ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        const Text(
-                          'Start Game',
+                      const SizedBox(height: 10),
+                      OutlinedButton.icon(
+                        onPressed: _startOnlineGame,
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          minimumSize: const Size.fromHeight(0),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(16),
+                          ),
+                        ),
+                        icon: const Icon(Icons.public_rounded, size: 20),
+                        label: const Text(
+                          'Play Online',
                           style: TextStyle(
-                            fontSize: 16,
+                            fontSize: 15,
                             fontWeight: FontWeight.bold,
                           ),
                         ),
-                        const SizedBox(width: 8),
-                        const Icon(Icons.arrow_forward_rounded, size: 20),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 ),
               ),

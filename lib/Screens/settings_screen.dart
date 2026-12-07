@@ -11,6 +11,7 @@ import '../services/api_service.dart';
 import '../services/background_service.dart';
 import '../services/call_history_store.dart';
 import '../services/call_service.dart';
+import '../services/ludo_online_service.dart';
 import '../services/profile_store.dart';
 import '../services/push_notification_service.dart';
 import '../services/realtime_service.dart';
@@ -268,6 +269,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     unawaited(BackgroundService.stop());
     CallService.instance.detach();
     RealtimeService.instance.disconnect();
+    LudoOnlineService.instance.reset();
     await PushNotificationService.instance.unregisterForSession(widget.session);
     await SessionStore.clear();
     if (!mounted) return;

@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 
+import 'Games/Ludo/ludo_invitations_screen.dart';
+import 'Games/Ludo/ludo_online_game_screen.dart';
+import 'Games/Ludo/ludo_online_models.dart';
 import 'Model/chat_model.dart';
 import 'Screens/call_page.dart';
 import 'Screens/home_screen.dart';
@@ -8,6 +11,7 @@ import 'Screens/indivisual_page.dart';
 import 'Screens/login_screen.dart';
 import 'services/background_service.dart';
 import 'services/call_service.dart';
+import 'services/ludo_online_service.dart';
 import 'services/notification_sound_service.dart';
 import 'services/push_notification_service.dart';
 import 'services/realtime_service.dart';
@@ -18,6 +22,62 @@ import 'theme/theme_controller.dart';
 
 final GlobalKey<NavigatorState> rootNavigatorKey = GlobalKey<NavigatorState>();
 bool _callPageOpen = false;
+bool _ludoInvitationsOpen = false;
+
+void _openLudoGame() {
+  final service = LudoOnlineService.instance;
+  if (service.gameScreenOpen) return;
+
+  final navState = rootNavigatorKey.currentState;
+  if (navState == null) {
+    WidgetsBinding.instance.addPostFrameCallback((_) => _openLudoGame());
+    return;
+  }
+
+  service.gameScreenOpen = true;
+  navState
+      .push(
+    MaterialPageRoute<void>(builder: (_) => const LudoOnlineGameScreen()),
+  )
+      .whenComplete(() {
+    service.gameScreenOpen = false;
+  });
+}
+
+void _openLudoInvitations() {
+  BackgroundService.bringToForeground();
+  if (_ludoInvitationsOpen) return;
+
+  final navState = rootNavigatorKey.currentState;
+  if (navState == null) {
+    WidgetsBinding.instance.addPostFrameCallback((_) => _openLudoInvitations());
+    return;
+  }
+
+  _ludoInvitationsOpen = true;
+  unawaited(LudoOnlineService.instance.refreshInvitations());
+  navState
+      .push(
+    MaterialPageRoute<void>(builder: (_) => const LudoInvitationsScreen()),
+  )
+      .whenComplete(() {
+    _ludoInvitationsOpen = false;
+  });
+}
+
+void _showLudoInviteNotification(LudoInvitation invitation) {
+  unawaited(
+    NotificationSoundService.instance.showLudoInviteNotification(
+      hostName:
+          invitation.hostName.isEmpty ? 'A player' : invitation.hostName,
+      inviteId: invitation.inviteId,
+      gameId: invitation.gameId,
+      hostId: invitation.hostId,
+      playerCount: invitation.playerCount,
+      expiresAt: invitation.expiresAt.millisecondsSinceEpoch,
+    ),
+  );
+}
 
 void _ensureCallPageOpen() {
   if (_callPageOpen) return;
@@ -103,6 +163,14 @@ void main() async {
     debugPrint('NotificationSoundService init failed: $e');
   }
 
+  final ludoService = LudoOnlineService.instance;
+  ludoService.onGameStarted = _openLudoGame;
+  ludoService.onOpenGame = _openLudoGame;
+  ludoService.onOpenInvitations = _openLudoInvitations;
+  ludoService.onInvitationReceived = _showLudoInviteNotification;
+  NotificationSoundService.instance.onOpenLudoInvitations = _openLudoInvitations;
+  PushNotificationService.instance.onOpenLudoInvitations = _openLudoInvitations;
+
   // Pre-connect session on startup so background service & socket are immediately active
   final savedSession = await SessionStore.load();
   if (savedSession != null) {
@@ -110,6 +178,7 @@ void main() async {
     CallService.instance.currentUserId = savedSession.userId;
     CallService.instance.attach();
     unawaited(BackgroundService.start());
+    unawaited(ludoService.refreshInvitations());
   }
 
   NotificationSoundService.instance.onReturnToCall = () {

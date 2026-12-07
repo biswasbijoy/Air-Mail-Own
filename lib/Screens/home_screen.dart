@@ -9,6 +9,7 @@ import 'package:airmail/Screens/login_screen.dart';
 import 'package:airmail/Screens/select_contact_page.dart';
 import 'package:airmail/services/background_service.dart';
 import 'package:airmail/services/call_service.dart';
+import 'package:airmail/services/ludo_online_service.dart';
 import 'package:airmail/services/push_notification_service.dart';
 import 'package:airmail/services/realtime_service.dart';
 import 'package:airmail/services/session.dart';
@@ -122,6 +123,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     unawaited(BackgroundService.stop());
     CallService.instance.detach();
     RealtimeService.instance.disconnect();
+    LudoOnlineService.instance.reset();
     await PushNotificationService.instance.unregisterForSession(widget.session);
     await SessionStore.clear();
     if (!mounted) return;

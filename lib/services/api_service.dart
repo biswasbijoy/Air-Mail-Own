@@ -211,6 +211,17 @@ class ApiService {
         .toList();
   }
 
+  Future<List<Map<String, dynamic>>> fetchLudoInvitations() async {
+    final data = await _get('/api/ludo/invitations');
+    if (data is! Map) return [];
+    final invitations = data['invitations'];
+    if (invitations is! List) return [];
+    return invitations
+        .whereType<Map>()
+        .map((item) => Map<String, dynamic>.from(item))
+        .toList();
+  }
+
   Future<bool> clearCallHistory() async {
     final data = await _delete('/api/calls');
     return data is Map && data['cleared'] == true;

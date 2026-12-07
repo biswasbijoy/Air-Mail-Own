@@ -138,6 +138,26 @@ const userCalls = new Map();
 const CALL_RING_TIMEOUT_MS =
   Number(process.env.CALL_RING_TIMEOUT_MS) || 45000;
 
+const LUDO_INVITE_TIMEOUT_MS =
+  Number(process.env.LUDO_INVITE_TIMEOUT_MS) || 30000;
+const LUDO_TURN_TIMEOUT_MS =
+  Number(process.env.LUDO_TURN_TIMEOUT_MS) || 30000;
+const LUDO_FINISHED_RETENTION_MS = 5 * 60 * 1000;
+const LUDO_PATH_STEPS = 56;
+const LUDO_TOKEN_COUNT = 4;
+
+const ludoGames = new Map();
+const ludoUserGames = new Map();
+const ludoInvites = new Map();
+
+const LUDO_COLOR_ORDER = {
+  2: ['red', 'yellow'],
+  3: ['red', 'green', 'yellow'],
+  4: ['red', 'green', 'yellow', 'blue'],
+};
+const LUDO_START_OFFSET = { red: 0, green: 13, yellow: 26, blue: 39 };
+const LUDO_SAFE_CIRCUIT = new Set([0, 8, 13, 21, 26, 34, 39, 47]);
+
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PUBLIC_USER_FIELDS = 'name email avatar createdAt';
 
@@ -351,6 +371,599 @@ function serializeMessage(doc, senderUser = null) {
     message: doc.message,
     createdAt: doc.createdAt.toISOString(),
   };
+}
+
+function ludoIsConnected(userId) {
+  return onlineSockets.has(userId);
+}
+
+function ludoPendingInvitesFor(userId) {
+  const result = [];
+  for (const invite of ludoInvites.values()) {
+    if (invite.inviteeId !== userId) continue;
+    if (invite.status !== 'pending') continue;
+    const game = ludoGames.get(invite.gameId);
+    if (!game || game.status !== 'lobby') continue;
+    result.push(invite);
+  }
+  return result;
+}
+
+function serializeLudoInvite(invite) {
+  const game = ludoGames.get(invite.gameId);
+  return {
+    inviteId: invite.inviteId,
+    gameId: invite.gameId,
+    hostId: invite.hostId,
+    hostName: invite.hostName,
+    inviteeId: invite.inviteeId,
+    playerCount: game ? game.targetPlayerCount : invite.playerCount,
+    status: invite.status,
+    createdAt: new Date(invite.createdAt).toISOString(),
+    expiresAt: invite.expiresAt,
+  };
+}
+
+function serializeLudoLobby(game) {
+  return {
+    gameId: game.gameId,
+    hostId: game.hostId,
+    status: game.status,
+    targetPlayerCount: game.targetPlayerCount,
+    deadline: game.lobbyDeadline,
+    players: game.players.map((player) => ({
+      userId: player.userId,
+      name: player.name,
+      color: player.color || null,
+      connected: ludoIsConnected(player.userId),
+    })),
+    invites: game.invites
+      .map((inviteId) => ludoInvites.get(inviteId))
+      .filter(Boolean)
+      .map((invite) => ({
+        inviteId: invite.inviteId,
+        inviteeId: invite.inviteeId,
+        inviteeName: invite.inviteeName,
+        status: invite.status,
+        expiresAt: invite.expiresAt,
+      })),
+  };
+}
+
+function ludoMovableTokenIndexes(game) {
+  if (game.status !== 'playing') return [];
+  const player = game.players[game.state.turnIndex];
+  if (!player || player.left) return [];
+  const dice = game.state.diceValue;
+  if (!dice) return [];
+
+  const indexes = [];
+  player.tokens.forEach((step, index) => {
+    if (step === -1) {
+      if (dice === 6) indexes.push(index);
+    } else if (step + dice <= LUDO_PATH_STEPS) {
+      indexes.push(index);
+    }
+  });
+  return indexes;
+}
+
+function serializeLudoState(game) {
+  const current = game.players[game.state.turnIndex] || null;
+  return {
+    gameId: game.gameId,
+    status: game.status,
+    playerCount: game.players.length,
+    players: game.players.map((player) => ({
+      userId: player.userId,
+      name: player.name,
+      color: player.color,
+      connected: ludoIsConnected(player.userId),
+      left: Boolean(player.left),
+      tokens: player.tokens ? player.tokens.slice() : [],
+    })),
+    turnIndex: game.state.turnIndex,
+    turnUserId: current ? current.userId : null,
+    turnColor: current ? current.color : null,
+    diceValue: game.state.diceValue,
+    phase: game.state.phase,
+    movableTokens: ludoMovableTokenIndexes(game),
+    winners: game.winners.slice(),
+    chat: game.chat.slice(-100),
+    turnDeadline: game.state.turnDeadline,
+    seq: game.state.seq,
+    startedAt: game.startedAt ? new Date(game.startedAt).toISOString() : null,
+  };
+}
+
+function ludoEmitState(game) {
+  game.state.seq += 1;
+  io.to(`ludo:${game.gameId}`).emit('ludo_state', serializeLudoState(game));
+}
+
+function ludoEmitLobby(game) {
+  io.to(`ludo:${game.gameId}`).emit('ludo_lobby', serializeLudoLobby(game));
+}
+
+function clearLudoTimers(game) {
+  if (game.turnTimeout) clearTimeout(game.turnTimeout);
+  if (game.autoMoveTimeout) clearTimeout(game.autoMoveTimeout);
+  if (game.lobbyTimeout) clearTimeout(game.lobbyTimeout);
+  if (game.decisionTimeout) clearTimeout(game.decisionTimeout);
+  game.turnTimeout = null;
+  game.autoMoveTimeout = null;
+  game.lobbyTimeout = null;
+  game.decisionTimeout = null;
+}
+
+function ludoArmTurnTimer(game, delayMs = LUDO_TURN_TIMEOUT_MS) {
+  if (game.turnTimeout) clearTimeout(game.turnTimeout);
+  game.state.turnDeadline = Date.now() + delayMs;
+  game.turnTimeout = setTimeout(() => {
+    game.turnTimeout = null;
+    if (game.status !== 'playing') return;
+    if (game.state.phase === 'roll') {
+      ludoRollForTurn(game, { auto: true });
+    } else if (game.state.phase === 'move') {
+      ludoAutoMove(game, { auto: true });
+    }
+  }, delayMs);
+}
+
+function ludoRefreshPendingInvites(game) {
+  const expiresAt = Date.now() + LUDO_INVITE_TIMEOUT_MS;
+  const pending = [];
+
+  for (const inviteId of game.invites) {
+    const invite = ludoInvites.get(inviteId);
+    if (!invite || invite.status !== 'pending') continue;
+    invite.expiresAt = expiresAt;
+    pending.push(invite);
+  }
+
+  for (const invite of pending) {
+    io.to(`user:${invite.inviteeId}`).emit('ludo_invited', serializeLudoInvite(invite));
+    sendPushToUser(invite.inviteeId, {
+      data: {
+        type: 'ludo_invite',
+        inviteId: invite.inviteId,
+        gameId: game.gameId,
+        hostId: game.hostId,
+        hostName: invite.hostName,
+        playerCount: game.targetPlayerCount,
+        expiresAt,
+      },
+      highPriority: true,
+      ttl: LUDO_INVITE_TIMEOUT_MS,
+      collapseKey: `airmail-ludo-${invite.inviteId}`,
+    }).catch(() => {});
+  }
+
+  return pending.length > 0;
+}
+
+function ludoArmLobbyTimer(game, delayMs = LUDO_INVITE_TIMEOUT_MS) {
+  if (game.lobbyTimeout) clearTimeout(game.lobbyTimeout);
+  if (game.decisionTimeout) {
+    clearTimeout(game.decisionTimeout);
+    game.decisionTimeout = null;
+  }
+  game.lobbyDeadline = Date.now() + delayMs;
+  game.lobbyTimeout = setTimeout(() => {
+    game.lobbyTimeout = null;
+    ludoHandleLobbyDeadline(game);
+  }, delayMs);
+}
+
+function ludoHandleLobbyDeadline(game) {
+  if (game.status !== 'lobby') return;
+  game.lobbyDeadline = null;
+
+  if (game.players.length >= 2) {
+    ludoStartGame(game);
+    return;
+  }
+
+  ludoEnterHostDecision(game);
+}
+
+function ludoEnterHostDecision(game) {
+  if (game.lobbyTimeout) clearTimeout(game.lobbyTimeout);
+  game.lobbyTimeout = null;
+  game.lobbyDeadline = null;
+
+  if (game.decisionTimeout) clearTimeout(game.decisionTimeout);
+  game.decisionTimeout = setTimeout(() => {
+    game.decisionTimeout = null;
+    if (game.status === 'lobby' && !game.lobbyDeadline) {
+      ludoCancelLobby(game, 'No players joined');
+    }
+  }, LUDO_INVITE_TIMEOUT_MS);
+
+  io.to(`user:${game.hostId}`).emit('ludo_no_accepts', serializeLudoLobby(game));
+}
+
+function ludoCheckLobby(game) {
+  if (game.status !== 'lobby') return;
+
+  const pending = game.invites
+    .map((inviteId) => ludoInvites.get(inviteId))
+    .filter((invite) => invite && invite.status === 'pending');
+  const accepted = game.players.length - 1;
+
+  if (game.players.length >= game.targetPlayerCount) {
+    ludoStartGame(game);
+    return;
+  }
+
+  if (pending.length === 0) {
+    if (accepted >= 1) {
+      ludoStartGame(game);
+    } else {
+      ludoEnterHostDecision(game);
+    }
+    return;
+  }
+
+  if (!game.lobbyDeadline) {
+    ludoRefreshPendingInvites(game);
+    ludoArmLobbyTimer(game);
+  }
+
+  ludoEmitLobby(game);
+}
+
+function ludoStartGame(game) {
+  if (game.status !== 'lobby') return;
+  if (game.players.length < 2) {
+    ludoCancelLobby(game, 'Not enough players');
+    return;
+  }
+
+  clearLudoTimers(game);
+  game.lobbyDeadline = null;
+
+  for (const inviteId of game.invites) {
+    const invite = ludoInvites.get(inviteId);
+    if (!invite) continue;
+    if (invite.status === 'pending') {
+      io.to(`user:${invite.inviteeId}`).emit('ludo_invite_cancelled', {
+        inviteId,
+        gameId: game.gameId,
+        reason: 'Game started',
+      });
+    }
+    ludoInvites.delete(inviteId);
+  }
+  game.invites = [];
+
+  const colors = LUDO_COLOR_ORDER[game.players.length] || LUDO_COLOR_ORDER[4];
+  game.players.forEach((player, index) => {
+    player.color = colors[index];
+    player.tokens = new Array(LUDO_TOKEN_COUNT).fill(-1);
+    player.left = false;
+    ludoUserGames.set(player.userId, game.gameId);
+    io.in(`user:${player.userId}`).socketsJoin(`ludo:${game.gameId}`);
+  });
+
+  game.status = 'playing';
+  game.startedAt = Date.now();
+  game.chat = [];
+  game.winners = [];
+  game.state = {
+    turnIndex: 0,
+    diceValue: null,
+    phase: 'roll',
+    turnDeadline: null,
+    seq: 0,
+  };
+
+  game.state.seq += 1;
+  ludoArmTurnTimer(game);
+  const state = serializeLudoState(game);
+  io.to(`ludo:${game.gameId}`).emit('ludo_game_start', state);
+  io.to(`ludo:${game.gameId}`).emit('ludo_state', state);
+}
+
+function ludoCancelLobby(game, reason = 'Host cancelled the game') {
+  if (game.status !== 'lobby') return;
+
+  clearLudoTimers(game);
+  game.lobbyDeadline = null;
+  game.status = 'cancelled';
+
+  for (const inviteId of game.invites) {
+    const invite = ludoInvites.get(inviteId);
+    if (!invite) continue;
+    if (invite.status === 'pending') {
+      io.to(`user:${invite.inviteeId}`).emit('ludo_invite_cancelled', {
+        inviteId,
+        gameId: game.gameId,
+        reason,
+      });
+    }
+    ludoInvites.delete(inviteId);
+  }
+  game.invites = [];
+
+  for (const player of game.players) {
+    if (ludoUserGames.get(player.userId) === game.gameId) {
+      ludoUserGames.delete(player.userId);
+    }
+  }
+  ludoGames.delete(game.gameId);
+
+  io.to(`ludo:${game.gameId}`).emit('ludo_lobby_cancelled', {
+    gameId: game.gameId,
+    reason,
+  });
+}
+
+function ludoFinishGame(game, winnerPlayer = null, reason = '') {
+  if (game.status !== 'playing') return;
+
+  clearLudoTimers(game);
+  game.status = 'finished';
+  game.finishedAt = Date.now();
+
+  if (winnerPlayer && !game.winners.includes(winnerPlayer.userId)) {
+    game.winners.push(winnerPlayer.userId);
+  }
+
+  game.state.seq += 1;
+  const state = serializeLudoState(game);
+  io.to(`ludo:${game.gameId}`).emit('ludo_state', state);
+  io.to(`ludo:${game.gameId}`).emit('ludo_game_over', {
+    gameId: game.gameId,
+    reason,
+    winner: winnerPlayer
+      ? {
+          userId: winnerPlayer.userId,
+          name: winnerPlayer.name,
+          color: winnerPlayer.color,
+        }
+      : null,
+    state,
+  });
+
+  for (const player of game.players) {
+    if (ludoUserGames.get(player.userId) === game.gameId) {
+      ludoUserGames.delete(player.userId);
+    }
+  }
+
+  const cleanup = setTimeout(() => {
+    ludoGames.delete(game.gameId);
+  }, LUDO_FINISHED_RETENTION_MS);
+  if (typeof cleanup.unref === 'function') cleanup.unref();
+}
+
+function ludoRollDiceValue() {
+  return Math.floor(Math.random() * 6) + 1;
+}
+
+function ludoRollForTurn(game, { auto = false } = {}) {
+  if (game.status !== 'playing') return null;
+  if (game.state.phase !== 'roll') return null;
+
+  if (game.turnTimeout) {
+    clearTimeout(game.turnTimeout);
+    game.turnTimeout = null;
+  }
+  game.state.turnDeadline = null;
+
+  const dice = ludoRollDiceValue();
+  game.state.diceValue = dice;
+  game.state.phase = 'move';
+  const movable = ludoMovableTokenIndexes(game);
+
+  if (movable.length === 0) {
+    ludoEmitState(game);
+    game.autoMoveTimeout = setTimeout(() => {
+      game.autoMoveTimeout = null;
+      ludoAdvanceTurn(game);
+    }, auto ? 500 : 1000);
+    return dice;
+  }
+
+  if (auto) {
+    ludoEmitState(game);
+    game.autoMoveTimeout = setTimeout(() => {
+      game.autoMoveTimeout = null;
+      ludoAutoMove(game, { auto: true });
+    }, 900);
+    return dice;
+  }
+
+  const player = game.players[game.state.turnIndex];
+  const allInYard = player.tokens.every((step) => step === -1);
+
+  if (movable.length === 1 || allInYard) {
+    ludoEmitState(game);
+    game.autoMoveTimeout = setTimeout(() => {
+      game.autoMoveTimeout = null;
+      if (game.status !== 'playing' || game.state.phase !== 'move') return;
+      ludoApplyMove(game, movable[0], { auto: false });
+    }, 500);
+    return dice;
+  }
+
+  ludoArmTurnTimer(game);
+  ludoEmitState(game);
+  return dice;
+}
+
+function ludoChooseAutoToken(game, movable) {
+  const player = game.players[game.state.turnIndex];
+  const dice = game.state.diceValue;
+  const offset = LUDO_START_OFFSET[player.color];
+  const opponentPositions = new Set();
+
+  for (const other of game.players) {
+    if (other === player || other.left) continue;
+    const otherOffset = LUDO_START_OFFSET[other.color];
+    other.tokens.forEach((step) => {
+      if (step >= 0 && step < 51) {
+        opponentPositions.add((otherOffset + step) % 52);
+      }
+    });
+  }
+
+  let bestIndex = movable[0];
+  let bestScore = -Infinity;
+
+  for (const index of movable) {
+    const step = player.tokens[index];
+    let score = 0;
+
+    if (step === -1) {
+      score = 30;
+    } else {
+      const target = step + dice;
+      score = target;
+      if (target === LUDO_PATH_STEPS) {
+        score += 1000;
+      } else if (target >= 51) {
+        score += 200;
+      } else {
+        const abs = (offset + target) % 52;
+        if (!LUDO_SAFE_CIRCUIT.has(abs) && opponentPositions.has(abs)) {
+          score += 500;
+        }
+      }
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestIndex = index;
+    }
+  }
+
+  return bestIndex;
+}
+
+function ludoAutoMove(game, { auto = false } = {}) {
+  if (game.status !== 'playing' || game.state.phase !== 'move') return;
+
+  if (game.turnTimeout) {
+    clearTimeout(game.turnTimeout);
+    game.turnTimeout = null;
+  }
+  if (game.autoMoveTimeout) {
+    clearTimeout(game.autoMoveTimeout);
+    game.autoMoveTimeout = null;
+  }
+
+  const movable = ludoMovableTokenIndexes(game);
+  if (movable.length === 0) {
+    ludoAdvanceTurn(game);
+    return;
+  }
+
+  ludoApplyMove(game, ludoChooseAutoToken(game, movable), { auto });
+}
+
+function ludoApplyMove(game, tokenIndex, { auto = false } = {}) {
+  if (game.status !== 'playing' || game.state.phase !== 'move') return false;
+
+  const movable = ludoMovableTokenIndexes(game);
+  if (!movable.includes(tokenIndex)) return false;
+
+  if (game.turnTimeout) {
+    clearTimeout(game.turnTimeout);
+    game.turnTimeout = null;
+  }
+  if (game.autoMoveTimeout) {
+    clearTimeout(game.autoMoveTimeout);
+    game.autoMoveTimeout = null;
+  }
+
+  const player = game.players[game.state.turnIndex];
+  const dice = game.state.diceValue;
+  let extraRoll = dice === 6;
+  let captured = 0;
+
+  if (player.tokens[tokenIndex] === -1) {
+    player.tokens[tokenIndex] = 0;
+    extraRoll = true;
+  } else {
+    player.tokens[tokenIndex] += dice;
+    if (player.tokens[tokenIndex] === LUDO_PATH_STEPS) {
+      extraRoll = true;
+    }
+  }
+
+  const step = player.tokens[tokenIndex];
+  if (step >= 0 && step < 51) {
+    const abs = (LUDO_START_OFFSET[player.color] + step) % 52;
+    if (!LUDO_SAFE_CIRCUIT.has(abs)) {
+      for (const other of game.players) {
+        if (other === player || other.left) continue;
+        const otherOffset = LUDO_START_OFFSET[other.color];
+        other.tokens.forEach((otherStep, otherIndex) => {
+          if (otherStep >= 0 && otherStep < 51) {
+            const otherAbs = (otherOffset + otherStep) % 52;
+            if (otherAbs === abs) {
+              other.tokens[otherIndex] = -1;
+              captured += 1;
+            }
+          }
+        });
+      }
+      if (captured > 0) extraRoll = true;
+    }
+  }
+
+  const won = player.tokens.every((value) => value === LUDO_PATH_STEPS);
+  if (won) {
+    game.state.diceValue = null;
+    game.state.phase = 'roll';
+    ludoFinishGame(game, player, 'All tokens reached home');
+    return true;
+  }
+
+  game.state.diceValue = null;
+  game.state.phase = 'roll';
+
+  if (extraRoll) {
+    ludoArmTurnTimer(game, auto ? 3000 : LUDO_TURN_TIMEOUT_MS);
+    ludoEmitState(game);
+  } else {
+    ludoAdvanceTurn(game);
+  }
+
+  return true;
+}
+
+function ludoAdvanceTurn(game) {
+  if (game.status !== 'playing') return;
+
+  if (game.autoMoveTimeout) {
+    clearTimeout(game.autoMoveTimeout);
+    game.autoMoveTimeout = null;
+  }
+
+  const activePlayers = game.players.filter((player) => !player.left);
+  if (activePlayers.length <= 1) {
+    ludoFinishGame(game, activePlayers[0] || null, 'Opponents left the game');
+    return;
+  }
+
+  const total = game.players.length;
+  let nextIndex = game.state.turnIndex;
+  for (let i = 1; i <= total; i += 1) {
+    const candidate = (game.state.turnIndex + i) % total;
+    if (!game.players[candidate].left) {
+      nextIndex = candidate;
+      break;
+    }
+  }
+
+  game.state.turnIndex = nextIndex;
+  game.state.diceValue = null;
+  game.state.phase = 'roll';
+  ludoArmTurnTimer(game);
+  ludoEmitState(game);
 }
 
 function signToken(user) {
@@ -1107,6 +1720,18 @@ app.post('/api/calls/:callId/reject', apiLimiter, auth, async (req, res) => {
   return res.json({ ok: true });
 });
 
+app.get('/api/ludo/invitations', apiLimiter, auth, async (req, res) => {
+  try {
+    const invitations = ludoPendingInvitesFor(req.userId.toString()).map(
+      serializeLudoInvite
+    );
+    return res.json({ invitations });
+  } catch (err) {
+    console.error('Ludo invitations error:', err.message);
+    return res.status(500).json({ message: 'Server error' });
+  }
+});
+
 app.use((req, res) => {
   res.status(404).json({ message: 'Not found' });
 });
@@ -1188,6 +1813,18 @@ io.on('connection', (socket) => {
       const callId = userCalls.get(userId);
       if (callId) {
         endActiveCall(callId, 'Connection lost', userId);
+      }
+
+      const ludoGameId = ludoUserGames.get(userId);
+      const ludoGame = ludoGameId ? ludoGames.get(ludoGameId) : null;
+      if (ludoGame) {
+        if (ludoGame.status === 'lobby' && ludoGame.hostId === userId) {
+          ludoCancelLobby(ludoGame, 'Host disconnected');
+        } else if (ludoGame.status === 'playing') {
+          ludoEmitState(ludoGame);
+        } else if (ludoGame.status === 'lobby') {
+          ludoEmitLobby(ludoGame);
+        }
       }
 
       try {
@@ -1444,6 +2081,497 @@ io.on('connection', (socket) => {
     });
   });
 
+  socket.on('ludo_invite', async (payload, ack) => {
+    const body = payload && typeof payload === 'object' ? payload : {};
+    const reply = (data) => {
+      if (typeof ack === 'function') ack(data);
+    };
+
+    try {
+      if (ludoUserGames.has(userId)) {
+        throw new Error('You are already in a Ludo game');
+      }
+
+      const playerCount = Number(body.playerCount);
+      if (![2, 3, 4].includes(playerCount)) {
+        throw new Error('Choose 2 to 4 players');
+      }
+
+      const rawInvitees = Array.isArray(body.inviteeIds) ? body.inviteeIds : [];
+      const inviteeIds = [...new Set(rawInvitees.map((id) => String(id)))];
+      if (inviteeIds.length !== playerCount - 1) {
+        throw new Error(
+          `Select ${playerCount - 1} player${playerCount - 1 === 1 ? '' : 's'}`
+        );
+      }
+      if (
+        inviteeIds.some(
+          (id) => !mongoose.isValidObjectId(id) || id === userId
+        )
+      ) {
+        throw new Error('Invalid recipient');
+      }
+
+      const related = await getRelatedUserIds(userId);
+      if (inviteeIds.some((id) => !related.has(id))) {
+        throw new Error('You can only invite contacts');
+      }
+
+      const [host, inviteeDocs] = await Promise.all([
+        User.findById(userId).select(PUBLIC_USER_FIELDS).lean(),
+        User.find({ _id: { $in: inviteeIds } })
+          .select('name fcmTokens')
+          .lean(),
+      ]);
+      if (!host) throw new Error('User not found');
+
+      const inviteeById = new Map(
+        inviteeDocs.map((doc) => [doc._id.toString(), doc])
+      );
+      if (inviteeIds.some((id) => !inviteeById.has(id))) {
+        throw new Error('One or more players were not found');
+      }
+
+      const unavailable = inviteeIds.filter((id) => {
+        const doc = inviteeById.get(id);
+        const hasPush =
+          Array.isArray(doc.fcmTokens) && doc.fcmTokens.length > 0;
+        return !onlineSockets.has(id) && !hasPush;
+      });
+      if (unavailable.length > 0) {
+        throw new Error('One or more players are offline');
+      }
+
+      if (ludoUserGames.has(userId)) {
+        throw new Error('You are already in a Ludo game');
+      }
+      if (inviteeIds.some((id) => ludoUserGames.has(id))) {
+        throw new Error('One or more players are already in a game');
+      }
+
+      const gameId = randomUUID();
+      const now = Date.now();
+      const expiresAt = now + LUDO_INVITE_TIMEOUT_MS;
+      const game = {
+        gameId,
+        hostId: userId,
+        targetPlayerCount: playerCount,
+        players: [
+          {
+            userId,
+            name: host.name || 'Player',
+            color: null,
+            tokens: null,
+            left: false,
+          },
+        ],
+        invites: [],
+        status: 'lobby',
+        chat: [],
+        winners: [],
+        lobbyDeadline: null,
+        lobbyTimeout: null,
+        decisionTimeout: null,
+        turnTimeout: null,
+        autoMoveTimeout: null,
+        createdAt: now,
+      };
+
+      ludoGames.set(gameId, game);
+      ludoUserGames.set(userId, gameId);
+      socket.join(`ludo:${gameId}`);
+
+      for (const inviteeId of inviteeIds) {
+        const invitee = inviteeById.get(inviteeId);
+        const invite = {
+          inviteId: randomUUID(),
+          gameId,
+          hostId: userId,
+          hostName: host.name || 'Player',
+          inviteeId,
+          inviteeName: invitee.name || 'Player',
+          playerCount,
+          status: 'pending',
+          createdAt: now,
+          expiresAt,
+        };
+
+        ludoInvites.set(invite.inviteId, invite);
+        game.invites.push(invite.inviteId);
+
+        io.to(`user:${inviteeId}`).emit(
+          'ludo_invited',
+          serializeLudoInvite(invite)
+        );
+        sendPushToUser(inviteeId, {
+          data: {
+            type: 'ludo_invite',
+            inviteId: invite.inviteId,
+            gameId,
+            hostId: userId,
+            hostName: host.name || 'Player',
+            playerCount,
+            expiresAt,
+          },
+          highPriority: true,
+          ttl: LUDO_INVITE_TIMEOUT_MS,
+          collapseKey: `airmail-ludo-${invite.inviteId}`,
+        }).catch(() => {});
+      }
+
+      ludoArmLobbyTimer(game);
+      ludoEmitLobby(game);
+      reply({
+        ok: true,
+        gameId,
+        lobby: serializeLudoLobby(game),
+        expiresAt: game.lobbyDeadline,
+      });
+    } catch (err) {
+      reply({ ok: false, error: err.message });
+    }
+  });
+
+  socket.on('ludo_accept', (payload, ack) => {
+    const body = payload && typeof payload === 'object' ? payload : {};
+    const reply = (data) => {
+      if (typeof ack === 'function') ack(data);
+    };
+
+    try {
+      const invite = ludoInvites.get(body.inviteId);
+      if (!invite || invite.inviteeId !== userId) {
+        throw new Error('Invitation not found');
+      }
+      if (invite.status !== 'pending') {
+        throw new Error('Invitation is no longer valid');
+      }
+
+      const game = ludoGames.get(invite.gameId);
+      if (!game || game.status !== 'lobby') {
+        throw new Error('Lobby is no longer available');
+      }
+      if (ludoUserGames.has(userId)) {
+        throw new Error('You are already in a Ludo game');
+      }
+      if (game.players.some((player) => player.userId === userId)) {
+        throw new Error('You already joined this game');
+      }
+      if (game.players.length >= game.targetPlayerCount) {
+        throw new Error('Lobby is full');
+      }
+
+      invite.status = 'accepted';
+      game.players.push({
+        userId,
+        name: invite.inviteeName || 'Player',
+        color: null,
+        tokens: null,
+        left: false,
+      });
+      ludoUserGames.set(userId, game.gameId);
+      io.in(`user:${userId}`).socketsJoin(`ludo:${game.gameId}`);
+      io.to(`user:${game.hostId}`).emit(
+        'ludo_invite_updated',
+        serializeLudoInvite(invite)
+      );
+
+      ludoCheckLobby(game);
+      reply({ ok: true, gameId: game.gameId, lobby: serializeLudoLobby(game) });
+    } catch (err) {
+      reply({ ok: false, error: err.message });
+    }
+  });
+
+  socket.on('ludo_decline', (payload, ack) => {
+    const body = payload && typeof payload === 'object' ? payload : {};
+    const reply = (data) => {
+      if (typeof ack === 'function') ack(data);
+    };
+
+    try {
+      const invite = ludoInvites.get(body.inviteId);
+      if (!invite || invite.inviteeId !== userId) {
+        throw new Error('Invitation not found');
+      }
+      if (invite.status !== 'pending') {
+        throw new Error('Invitation is no longer valid');
+      }
+
+      const game = ludoGames.get(invite.gameId);
+      if (!game || game.status !== 'lobby') {
+        throw new Error('Lobby is no longer available');
+      }
+
+      invite.status = 'declined';
+      io.to(`user:${game.hostId}`).emit(
+        'ludo_invite_updated',
+        serializeLudoInvite(invite)
+      );
+      ludoCheckLobby(game);
+      reply({ ok: true });
+    } catch (err) {
+      reply({ ok: false, error: err.message });
+    }
+  });
+
+  socket.on('ludo_wait', (payload, ack) => {
+    const body = payload && typeof payload === 'object' ? payload : {};
+    const reply = (data) => {
+      if (typeof ack === 'function') ack(data);
+    };
+
+    try {
+      const game = ludoGames.get(body.gameId);
+      if (!game || game.hostId !== userId) {
+        throw new Error('Lobby not found');
+      }
+      if (game.status !== 'lobby') {
+        throw new Error('Game already started');
+      }
+
+      const refreshed = ludoRefreshPendingInvites(game);
+      if (!refreshed) {
+        throw new Error('No pending invitations');
+      }
+
+      ludoArmLobbyTimer(game);
+      ludoEmitLobby(game);
+      reply({ ok: true, deadline: game.lobbyDeadline });
+    } catch (err) {
+      reply({ ok: false, error: err.message });
+    }
+  });
+
+  socket.on('ludo_cancel', (payload, ack) => {
+    const body = payload && typeof payload === 'object' ? payload : {};
+    const reply = (data) => {
+      if (typeof ack === 'function') ack(data);
+    };
+
+    try {
+      const game = ludoGames.get(body.gameId);
+      if (!game || game.hostId !== userId) {
+        throw new Error('Lobby not found');
+      }
+      if (game.status !== 'lobby') {
+        throw new Error('Game already started');
+      }
+
+      ludoCancelLobby(game, 'Host cancelled the game');
+      reply({ ok: true });
+    } catch (err) {
+      reply({ ok: false, error: err.message });
+    }
+  });
+
+  socket.on('ludo_roll', (payload, ack) => {
+    const body = payload && typeof payload === 'object' ? payload : {};
+    const reply = (data) => {
+      if (typeof ack === 'function') ack(data);
+    };
+
+    try {
+      const game = ludoGames.get(body.gameId);
+      if (!game || game.status !== 'playing') {
+        throw new Error('Game is not running');
+      }
+      const player = game.players[game.state.turnIndex];
+      if (!player || player.userId !== userId) {
+        throw new Error('It is not your turn');
+      }
+      if (game.state.phase !== 'roll') {
+        throw new Error('You have already rolled');
+      }
+
+      const dice = ludoRollForTurn(game);
+      reply({ ok: true, dice });
+    } catch (err) {
+      reply({ ok: false, error: err.message });
+    }
+  });
+
+  socket.on('ludo_move', (payload, ack) => {
+    const body = payload && typeof payload === 'object' ? payload : {};
+    const reply = (data) => {
+      if (typeof ack === 'function') ack(data);
+    };
+
+    try {
+      const game = ludoGames.get(body.gameId);
+      if (!game || game.status !== 'playing') {
+        throw new Error('Game is not running');
+      }
+      const player = game.players[game.state.turnIndex];
+      if (!player || player.userId !== userId) {
+        throw new Error('It is not your turn');
+      }
+      if (game.state.phase !== 'move') {
+        throw new Error('Roll the dice first');
+      }
+
+      const tokenIndex = Number(
+        body.tokenId !== undefined ? body.tokenId : body.tokenIndex
+      );
+      if (!Number.isInteger(tokenIndex) || tokenIndex < 0 || tokenIndex >= LUDO_TOKEN_COUNT) {
+        throw new Error('Invalid token');
+      }
+      if (!ludoMovableTokenIndexes(game).includes(tokenIndex)) {
+        throw new Error('That token cannot move');
+      }
+
+      ludoApplyMove(game, tokenIndex);
+      reply({ ok: true });
+    } catch (err) {
+      reply({ ok: false, error: err.message });
+    }
+  });
+
+  socket.on('ludo_chat', (payload, ack) => {
+    const body = payload && typeof payload === 'object' ? payload : {};
+    const reply = (data) => {
+      if (typeof ack === 'function') ack(data);
+    };
+
+    try {
+      const game = ludoGames.get(body.gameId);
+      if (!game || !['lobby', 'playing'].includes(game.status)) {
+        throw new Error('Game is not available');
+      }
+
+      const player = game.players.find(
+        (entry) => entry.userId === userId && !entry.left
+      );
+      if (!player) throw new Error('You are not in this game');
+
+      const text = typeof body.message === 'string' ? body.message.trim() : '';
+      if (text.length < 1 || text.length > 500) {
+        throw new Error('Message must be between 1 and 500 characters');
+      }
+
+      const entry = {
+        id: randomUUID(),
+        userId,
+        name: player.name,
+        message: text,
+        createdAt: new Date().toISOString(),
+      };
+      game.chat.push(entry);
+      if (game.chat.length > 100) {
+        game.chat.splice(0, game.chat.length - 100);
+      }
+
+      io.to(`ludo:${game.gameId}`).emit('ludo_chat', {
+        gameId: game.gameId,
+        ...entry,
+      });
+      reply({ ok: true });
+    } catch (err) {
+      reply({ ok: false, error: err.message });
+    }
+  });
+
+  socket.on('ludo_leave', (payload, ack) => {
+    const body = payload && typeof payload === 'object' ? payload : {};
+    const reply = (data) => {
+      if (typeof ack === 'function') ack(data);
+    };
+
+    try {
+      const gameId = body.gameId || ludoUserGames.get(userId);
+      const game = gameId ? ludoGames.get(gameId) : null;
+      if (!game) throw new Error('Game not found');
+
+      const player = game.players.find((entry) => entry.userId === userId);
+      if (!player) throw new Error('You are not in this game');
+
+      if (game.status === 'lobby') {
+        if (game.hostId === userId) {
+          ludoCancelLobby(game, 'Host left the game');
+          reply({ ok: true });
+          return;
+        }
+
+        game.players = game.players.filter(
+          (entry) => entry.userId !== userId
+        );
+        const invite = game.invites
+          .map((inviteId) => ludoInvites.get(inviteId))
+          .find((entry) => entry && entry.inviteeId === userId);
+        if (invite && invite.status === 'accepted') {
+          invite.status = 'declined';
+          io.to(`user:${game.hostId}`).emit(
+            'ludo_invite_updated',
+            serializeLudoInvite(invite)
+          );
+        }
+
+        if (ludoUserGames.get(userId) === game.gameId) {
+          ludoUserGames.delete(userId);
+        }
+        io.in(`user:${userId}`).socketsLeave(`ludo:${game.gameId}`);
+        ludoCheckLobby(game);
+        reply({ ok: true });
+        return;
+      }
+
+      if (game.status === 'playing') {
+        if (player.left) {
+          reply({ ok: true });
+          return;
+        }
+
+        player.left = true;
+        if (ludoUserGames.get(userId) === game.gameId) {
+          ludoUserGames.delete(userId);
+        }
+        io.in(`user:${userId}`).socketsLeave(`ludo:${game.gameId}`);
+
+        const systemEntry = {
+          id: randomUUID(),
+          userId: null,
+          name: 'Game',
+          message: `${player.name} left the game`,
+          system: true,
+          createdAt: new Date().toISOString(),
+        };
+        game.chat.push(systemEntry);
+        if (game.chat.length > 100) {
+          game.chat.splice(0, game.chat.length - 100);
+        }
+
+        io.to(`ludo:${game.gameId}`).emit('ludo_chat', {
+          gameId: game.gameId,
+          ...systemEntry,
+        });
+
+        const activePlayers = game.players.filter((entry) => !entry.left);
+        if (activePlayers.length <= 1) {
+          ludoFinishGame(
+            game,
+            activePlayers[0] || null,
+            'Opponents left the game'
+          );
+        } else if (game.players[game.state.turnIndex] === player) {
+          ludoAdvanceTurn(game);
+        } else {
+          ludoEmitState(game);
+        }
+
+        reply({ ok: true });
+        return;
+      }
+
+      if (game.status === 'finished') {
+        io.in(`user:${userId}`).socketsLeave(`ludo:${game.gameId}`);
+      }
+
+      reply({ ok: true });
+    } catch (err) {
+      reply({ ok: false, error: err.message });
+    }
+  });
+
   socket.on('send_message', async (payload, ack) => {
     const body = payload && typeof payload === 'object' ? payload : {};
     const receiverId = body.receiverId;
@@ -1538,6 +2666,29 @@ io.on('connection', (socket) => {
       }
     } catch (err) {
       console.error('Pending call delivery error:', err.message);
+    }
+
+    try {
+      const invitations = ludoPendingInvitesFor(userId).map(serializeLudoInvite);
+      if (invitations.length > 0) {
+        socket.emit('ludo_pending_invites', { invitations });
+      }
+    } catch (err) {
+      console.error('Pending ludo invites delivery error:', err.message);
+    }
+
+    try {
+      const gameId = ludoUserGames.get(userId);
+      const game = gameId ? ludoGames.get(gameId) : null;
+      if (game && game.status === 'lobby') {
+        socket.join(`ludo:${game.gameId}`);
+        ludoEmitLobby(game);
+      } else if (game && game.status === 'playing') {
+        socket.join(`ludo:${game.gameId}`);
+        ludoEmitState(game);
+      }
+    } catch (err) {
+      console.error('Pending ludo game delivery error:', err.message);
     }
 
     try {

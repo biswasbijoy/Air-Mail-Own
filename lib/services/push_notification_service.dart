@@ -23,6 +23,7 @@ class PushNotificationService {
 
   void Function(String senderId)? onOpenChat;
   void Function(Map<String, dynamic> data)? onIncomingCall;
+  VoidCallback? onOpenLudoInvitations;
 
   bool get isReady => _ready && _tokenRegistered;
 
@@ -137,6 +138,21 @@ class PushNotificationService {
       return;
     }
 
+    if (type == 'ludo_invite') {
+      final inviteId = data['inviteId']?.toString() ?? '';
+      if (inviteId.isEmpty) return;
+      await NotificationSoundService.instance.showLudoInviteNotification(
+        hostName: data['hostName']?.toString() ?? 'A player',
+        inviteId: inviteId,
+        gameId: data['gameId']?.toString() ?? '',
+        hostId: data['hostId']?.toString() ?? '',
+        playerCount:
+            int.tryParse(data['playerCount']?.toString() ?? '') ?? 2,
+        expiresAt: int.tryParse(data['expiresAt']?.toString() ?? '') ?? 0,
+      );
+      return;
+    }
+
     if (type != 'message') return;
 
     final body =
@@ -170,6 +186,11 @@ class PushNotificationService {
 
     if (type == 'call') {
       onIncomingCall?.call(data);
+      return;
+    }
+
+    if (type == 'ludo_invite') {
+      onOpenLudoInvitations?.call();
       return;
     }
 
@@ -214,6 +235,20 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
       callId: data['callId']?.toString(),
       callerId: data['callerId']?.toString(),
       callerEmail: data['callerEmail']?.toString(),
+    );
+    return;
+  }
+
+  if (type == 'ludo_invite') {
+    final inviteId = data['inviteId']?.toString() ?? '';
+    if (inviteId.isEmpty) return;
+    await NotificationSoundService.instance.showLudoInviteNotification(
+      hostName: data['hostName']?.toString() ?? 'A player',
+      inviteId: inviteId,
+      gameId: data['gameId']?.toString() ?? '',
+      hostId: data['hostId']?.toString() ?? '',
+      playerCount: int.tryParse(data['playerCount']?.toString() ?? '') ?? 2,
+      expiresAt: int.tryParse(data['expiresAt']?.toString() ?? '') ?? 0,
     );
     return;
   }

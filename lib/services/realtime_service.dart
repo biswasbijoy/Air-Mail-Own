@@ -30,7 +30,23 @@ class RealtimeService {
       StreamController<CallEvent>.broadcast();
   final StreamController<CallRecordModel> _callHistory =
       StreamController<CallRecordModel>.broadcast();
+  final StreamController<Map<String, dynamic>> _ludoEvents =
+      StreamController<Map<String, dynamic>>.broadcast();
   final Map<String, Timer> _typingTimers = <String, Timer>{};
+
+  static const List<String> _ludoEventNames = <String>[
+    'ludo_invited',
+    'ludo_pending_invites',
+    'ludo_invite_updated',
+    'ludo_invite_cancelled',
+    'ludo_lobby',
+    'ludo_lobby_cancelled',
+    'ludo_no_accepts',
+    'ludo_game_start',
+    'ludo_state',
+    'ludo_chat',
+    'ludo_game_over',
+  ];
 
   io.Socket? _socket;
   String? _token;
@@ -43,6 +59,8 @@ class RealtimeService {
   Stream<CallEvent> get callEvents => _callEvents.stream;
 
   Stream<CallRecordModel> get callHistory => _callHistory.stream;
+
+  Stream<Map<String, dynamic>> get ludoEvents => _ludoEvents.stream;
 
   void notifyCallHistory(CallRecordModel record) {
     _callHistory.add(record);
@@ -90,6 +108,48 @@ class RealtimeService {
 
   void sendCallSignal(String callId, Map<String, dynamic> data) {
     _emit('webrtc_signal', {'callId': callId, 'data': data});
+  }
+
+  Future<Map<String, dynamic>> inviteLudo({
+    required int playerCount,
+    required List<String> inviteeIds,
+  }) {
+    return _emitWithAck('ludo_invite', {
+      'playerCount': playerCount,
+      'inviteeIds': inviteeIds,
+    });
+  }
+
+  Future<Map<String, dynamic>> acceptLudoInvite(String inviteId) {
+    return _emitWithAck('ludo_accept', {'inviteId': inviteId});
+  }
+
+  Future<Map<String, dynamic>> declineLudoInvite(String inviteId) {
+    return _emitWithAck('ludo_decline', {'inviteId': inviteId});
+  }
+
+  Future<Map<String, dynamic>> waitLudoLobby(String gameId) {
+    return _emitWithAck('ludo_wait', {'gameId': gameId});
+  }
+
+  Future<Map<String, dynamic>> cancelLudoLobby(String gameId) {
+    return _emitWithAck('ludo_cancel', {'gameId': gameId});
+  }
+
+  Future<Map<String, dynamic>> rollLudoDice(String gameId) {
+    return _emitWithAck('ludo_roll', {'gameId': gameId});
+  }
+
+  Future<Map<String, dynamic>> moveLudoToken(String gameId, int tokenId) {
+    return _emitWithAck('ludo_move', {'gameId': gameId, 'tokenId': tokenId});
+  }
+
+  Future<Map<String, dynamic>> sendLudoChat(String gameId, String message) {
+    return _emitWithAck('ludo_chat', {'gameId': gameId, 'message': message});
+  }
+
+  Future<Map<String, dynamic>> leaveLudoGame(String gameId) {
+    return _emitWithAck('ludo_leave', {'gameId': gameId});
   }
 
   void broadcastProfileUpdate(String userId, String? avatar) {
@@ -316,6 +376,16 @@ class RealtimeService {
         _callHistory.add(record);
       } catch (_) {}
     });
+
+    for (final eventName in _ludoEventNames) {
+      socket.on(eventName, (data) {
+        if (data is! Map) return;
+        _ludoEvents.add({
+          'event': eventName,
+          'data': Map<String, dynamic>.from(data),
+        });
+      });
+    }
 
     socket.on('new_message', (data) {
       if (data is! Map) return;

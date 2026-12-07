@@ -29,6 +29,7 @@ class NotificationSoundService {
   VoidCallback? onReturnToCall;
   VoidCallback? onDeclineCall;
   VoidCallback? onAnswerCall;
+  VoidCallback? onOpenLudoInvitations;
   void Function(String senderId)? onOpenChat;
   void Function(Map<String, dynamic> data)? onPushCall;
 
@@ -147,6 +148,16 @@ class NotificationSoundService {
               enableVibration: true,
             ),
           );
+          await androidImpl?.createNotificationChannel(
+            const AndroidNotificationChannel(
+              'airmail_games_v1',
+              'Game Invitations',
+              description: 'Notifications for Ludo game invitations',
+              importance: Importance.high,
+              playSound: true,
+              enableVibration: true,
+            ),
+          );
         } catch (e) {
           debugPrint('Android notification setup error: $e');
         }
@@ -177,13 +188,13 @@ class NotificationSoundService {
     _pendingPayload = null;
     _pendingActionId = null;
 
-    _handlePayload(payload);
+    final handledLudo = _handlePayload(payload);
     if (actionId == 'answer_call') {
       onAnswerCall?.call();
       onReturnToCall?.call();
     } else if (actionId == 'decline_call') {
       onDeclineCall?.call();
-    } else if (payload != null && payload.isNotEmpty) {
+    } else if (!handledLudo && payload != null && payload.isNotEmpty) {
       onReturnToCall?.call();
     }
   }
@@ -197,8 +208,8 @@ class NotificationSoundService {
     return true;
   }
 
-  void _handlePayload(String? payload) {
-    if (payload == null || payload.isEmpty) return;
+  bool _handlePayload(String? payload) {
+    if (payload == null || payload.isEmpty) return false;
 
     if (payload.startsWith('{')) {
       try {
@@ -207,18 +218,23 @@ class NotificationSoundService {
           final data = Map<String, dynamic>.from(decoded);
           if (data['type']?.toString() == 'call') {
             onPushCall?.call(data);
-            return;
+            return false;
+          }
+          if (data['type']?.toString() == 'ludo_invite') {
+            onOpenLudoInvitations?.call();
+            return true;
           }
           final senderId = data['senderId']?.toString();
           if (senderId != null && senderId.isNotEmpty) {
             onOpenChat?.call(senderId);
           }
-          return;
+          return false;
         }
       } catch (_) {}
     }
 
     onOpenChat?.call(payload);
+    return false;
   }
 
   // --- Sound & Ringtone Handling ---
@@ -488,6 +504,63 @@ class NotificationSoundService {
       );
     } catch (e) {
       debugPrint('Show missed call notification error: $e');
+    }
+  }
+
+  Future<void> showLudoInviteNotification({
+    required String hostName,
+    required String inviteId,
+    required String gameId,
+    required String hostId,
+    required int playerCount,
+    required int expiresAt,
+  }) async {
+    if (!SettingsService.instance.notifications) return;
+    if (inviteId.isEmpty || !claimNotification('ludo:$inviteId')) return;
+
+    final payload = jsonEncode({
+      'type': 'ludo_invite',
+      'inviteId': inviteId,
+      'gameId': gameId,
+      'hostId': hostId,
+      'hostName': hostName,
+      'playerCount': playerCount,
+      'expiresAt': expiresAt,
+    });
+
+    try {
+      const androidDetails = AndroidNotificationDetails(
+        'airmail_games_v1',
+        'Game Invitations',
+        channelDescription: 'Notifications for Ludo game invitations',
+        importance: Importance.high,
+        priority: Priority.high,
+        category: AndroidNotificationCategory.social,
+        audioAttributesUsage: AudioAttributesUsage.notification,
+        showWhen: true,
+        enableVibration: true,
+        playSound: true,
+        visibility: NotificationVisibility.public,
+      );
+      const details = NotificationDetails(
+        android: androidDetails,
+        iOS: DarwinNotificationDetails(
+          presentAlert: true,
+          presentBadge: true,
+          presentSound: true,
+        ),
+      );
+
+      final id = messageNotificationBaseId + (++_messageCount % 50);
+      await _notifications.show(
+        id: id,
+        title: 'Ludo Invitation',
+        body: '$hostName invited you to a $playerCount-player match',
+        notificationDetails: details,
+        payload: payload,
+      );
+    } catch (e) {
+      debugPrint('Show Ludo invite notification error: $e');
     }
   }
 
