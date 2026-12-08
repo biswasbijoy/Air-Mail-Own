@@ -2099,10 +2099,8 @@ io.on('connection', (socket) => {
 
       const rawInvitees = Array.isArray(body.inviteeIds) ? body.inviteeIds : [];
       const inviteeIds = [...new Set(rawInvitees.map((id) => String(id)))];
-      if (inviteeIds.length !== playerCount - 1) {
-        throw new Error(
-          `Select ${playerCount - 1} player${playerCount - 1 === 1 ? '' : 's'}`
-        );
+      if (inviteeIds.length === 0) {
+        throw new Error('Select at least one player to invite');
       }
       if (
         inviteeIds.some(

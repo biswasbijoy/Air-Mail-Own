@@ -32,8 +32,6 @@ class _LudoOnlineLobbyScreenState extends State<LudoOnlineLobbyScreen> {
   String? _currentUserId;
   Timer? _ticker;
 
-  int get _requiredInvites => widget.targetPlayerCount - 1;
-
   @override
   void initState() {
     super.initState();
@@ -96,22 +94,12 @@ class _LudoOnlineLobbyScreenState extends State<LudoOnlineLobbyScreen> {
         _selectedIds.remove(id);
         return;
       }
-      if (_selectedIds.length >= _requiredInvites) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              'Select ${_requiredInvites == 1 ? '1 player' : '$_requiredInvites players'} for this match',
-            ),
-          ),
-        );
-        return;
-      }
       _selectedIds.add(id);
     });
   }
 
   Future<void> _sendInvites() async {
-    if (_sending || _selectedIds.length != _requiredInvites) return;
+    if (_sending || _selectedIds.isEmpty) return;
     setState(() => _sending = true);
 
     final result = await LudoOnlineService.instance.invite(
@@ -318,7 +306,7 @@ class _LudoOnlineLobbyScreenState extends State<LudoOnlineLobbyScreen> {
                                   ),
                                   const SizedBox(height: 2),
                                   Text(
-                                    'Select $_requiredInvites ${_requiredInvites == 1 ? 'contact' : 'contacts'} to invite',
+                                    'Select any number of contacts. Up to ${widget.targetPlayerCount} players can join.',
                                     style: TextStyle(
                                       fontSize: 13,
                                       color: scheme.onSurfaceVariant,
@@ -434,7 +422,7 @@ class _LudoOnlineLobbyScreenState extends State<LudoOnlineLobbyScreen> {
               width: double.infinity,
               child: FilledButton(
                 onPressed: _sending ||
-                        _selectedIds.length != _requiredInvites ||
+                        _selectedIds.isEmpty ||
                         _contacts.isEmpty
                     ? null
                     : _sendInvites,
@@ -448,7 +436,7 @@ class _LudoOnlineLobbyScreenState extends State<LudoOnlineLobbyScreen> {
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
                     : Text(
-                        'Send Invites (${_selectedIds.length}/$_requiredInvites)',
+                        'Send Invites (${_selectedIds.length})',
                       ),
               ),
             ),
